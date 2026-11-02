@@ -21,7 +21,6 @@ def C1PremiumModel : SchedMachineModel {
   let MicroOpBufferSize     = 320; // Entries in micro-op re-order buffer.
   let LoadLatency           =   4; // Optimistic load latency.
   let MispredictPenalty     =  10; // Extra cycles for mispredicted branch.
-  let LoopMicroOpBufferSize =  16;
   let CompleteModel         =   1;
 
   list<Predicate> UnsupportedFeatures = !listconcat(SME2p1Unsupported.F,

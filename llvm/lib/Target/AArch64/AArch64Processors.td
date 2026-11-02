@@ -254,7 +254,10 @@ def TuneC1Pro : SubtargetFeature<"c1-pro", "ARMProcFamily",
                                   FeatureFuseCmpCSel,
                                   FeatureFuseCmpCSet,
                                   FeatureEnableSelectOptimize,
-                                  FeaturePredictableSelectIsExpensive]>;
+                                  FeatureUseFixedOverScalableIfEqualCost,
+                                  FeatureAvoidLDAPUR,
+                                  FeaturePredictableSelectIsExpensive,
+                                  FeatureLimited64bitVectorMulBandwidth]>;
 
 def TuneR82 : SubtargetFeature<"cortex-r82", "ARMProcFamily",
                                "CortexR82",

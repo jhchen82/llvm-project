@@ -130,15 +130,23 @@ void AArch64Subtarget::initializeProperties(bool HasMinSize) {
   case CortexA715:
   case CortexA720:
   case CortexA725:
-  case C1Pro:
   case CortexX2:
   case CortexX3:
   case CortexX4:
   case CortexX925:
-  case C1Premium:
+    PrefFunctionAlignment = Align(16);
+    VScaleForTuning = 1;
+    PrefLoopAlignment = Align(32);
+    MaxBytesForLoopAlignment = 16;
+    break;
   case C1Ultra:
   case C2Ultra:
-    PrefFunctionAlignment = Align(16);
+    EpilogueVectorizationMinVF = 8;
+    ScatterOverhead = 13;
+    [[fallthrough]];
+  case C1Pro:
+  case C1Premium:
+    PrefFunctionAlignment = Align(32);
     VScaleForTuning = 1;
     PrefLoopAlignment = Align(32);
     MaxBytesForLoopAlignment = 16;
