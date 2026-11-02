@@ -792,6 +792,9 @@ private:
   bool tryConvertIf(MachineBasicBlock *);
   void invalidateTraces();
   bool shouldConvertIf();
+  std::pair<bool, bool>
+  isLoopCarriedRecurrence(const SSAIfConv::PHIInfo &PI,
+                          const MachineLoop *CurrentLoop) const;
   bool isConditionDataDependent();
   bool doOperandsComeFromMemory(const MachineInstr *ConditionDef);
   bool hasCallOrLoopInRange(const MachineInstr *From, const MachineInstr *To);
@@ -1073,6 +1076,111 @@ bool EarlyIfConverter::doOperandsComeFromMemory(
   return false;
 }
 
+/// Check if a tail PHI feeds a loop-header PHI in CurrentLoop that in turn
+/// contributes to the PHI's incoming values (first bool) or the branch
+/// condition (second bool) inside CurrentLoop, forming a loop-carried
+/// recurrence.
+std::pair<bool, bool> EarlyIfConverter::isLoopCarriedRecurrence(
+    const SSAIfConv::PHIInfo &PI, const MachineLoop *CurrentLoop) const {
+  if (!CurrentLoop)
+    return {false, false};
+
+  Register PhiDefReg = PI.PHI->getOperand(0).getReg();
+  if (!PhiDefReg.isVirtual())
+    return {false, false};
+
+  const MachineBasicBlock *Header = CurrentLoop->getHeader();
+  SmallDenseSet<Register, 8> HeaderPHIRegs;
+  SmallDenseSet<Register, 8> VisitedFwd;
+  SmallVector<Register, 8> FwdWorklist;
+  FwdWorklist.push_back(PhiDefReg);
+
+  while (!FwdWorklist.empty() &&
+         VisitedFwd.size() < Opts.early_ifcvt_max_steps) {
+    Register Reg = FwdWorklist.pop_back_val();
+    if (!Reg.isVirtual() || !VisitedFwd.insert(Reg).second)
+      continue;
+    for (const MachineInstr &UseMI : MRI->use_nodbg_instructions(Reg)) {
+      const MachineBasicBlock *UseBB = UseMI.getParent();
+      if (!CurrentLoop->contains(UseBB))
+        continue;
+      if (UseMI.isPHI() && UseBB == Header) {
+        HeaderPHIRegs.insert(UseMI.getOperand(0).getReg());
+        continue;
+      }
+      if (UseMI.isPHI() || UseMI.isCopyLike()) {
+        Register DefReg = UseMI.getOperand(0).getReg();
+        if (DefReg.isVirtual())
+          FwdWorklist.push_back(DefReg);
+      }
+    }
+  }
+
+  if (HeaderPHIRegs.empty())
+    return {false, false};
+
+  auto ReachableFromHeaderPHI = [&](ArrayRef<Register> Seeds) {
+    SmallDenseSet<Register, 16> VisitedBwd;
+    SmallVector<Register, 16> BwdWorklist;
+    auto EnqueueReg = [&](Register R) {
+      if (R.isVirtual() && !VisitedBwd.count(R))
+        BwdWorklist.push_back(R);
+    };
+    for (Register R : Seeds)
+      EnqueueReg(R);
+
+    while (!BwdWorklist.empty() &&
+           VisitedBwd.size() < Opts.early_ifcvt_max_steps) {
+      Register Reg = BwdWorklist.pop_back_val();
+      if (!VisitedBwd.insert(Reg).second)
+        continue;
+      if (HeaderPHIRegs.count(Reg))
+        return true;
+      const MachineInstr *DefMI = MRI->getVRegDef(Reg);
+      if (!DefMI || !CurrentLoop->contains(DefMI->getParent()))
+        continue;
+      if (DefMI->isPHI() && DefMI->getParent() == Header)
+        continue;
+      for (const MachineOperand &MO : DefMI->operands())
+        if (MO.isReg() && MO.isUse())
+          EnqueueReg(MO.getReg());
+    }
+    return false;
+  };
+
+  bool LegsCarried = ReachableFromHeaderPHI({PI.TReg, PI.FReg});
+
+  SmallVector<Register, 8> CondSeeds;
+  for (const MachineOperand &MO : IfConv.Cond)
+    if (MO.isReg() && MO.isUse() && MO.getReg().isVirtual())
+      CondSeeds.push_back(MO.getReg());
+  for (const MachineInstr &TermMI :
+       make_range(IfConv.Head->getFirstTerminator(), IfConv.Head->end())) {
+    for (const MachineOperand &MO : TermMI.operands()) {
+      if (!MO.isReg() || !MO.isUse())
+        continue;
+      Register Reg = MO.getReg();
+      if (Reg.isVirtual()) {
+        CondSeeds.push_back(Reg);
+      } else if (Reg.isPhysical()) {
+        for (const MachineInstr &HeadMI :
+             reverse(make_range(IfConv.Head->begin(),
+                                IfConv.Head->getFirstTerminator()))) {
+          if (HeadMI.modifiesRegister(Reg, STI->getRegisterInfo())) {
+            for (const MachineOperand &DefMO : HeadMI.operands())
+              if (DefMO.isReg() && DefMO.isUse() && DefMO.getReg().isVirtual())
+                CondSeeds.push_back(DefMO.getReg());
+            break;
+          }
+        }
+      }
+    }
+  }
+  bool CondCarried = ReachableFromHeaderPHI(CondSeeds);
+
+  return {LegsCarried, CondCarried};
+}
+
 /// Check if the branch condition is data-dependent (comes from memory loads).
 bool EarlyIfConverter::isConditionDataDependent() {
   TargetInstrInfo::MachineBranchPredicate MBP;
@@ -1268,20 +1376,40 @@ bool EarlyIfConverter::shouldConvertIf() {
   CriticalPathInfo TBlock{};
   CriticalPathInfo FBlock{};
   bool ShouldConvert = true;
+  unsigned EffectiveCondCritLimit = CritLimit;
+  unsigned EffectivePhiCritLimit = CritLimit;
   for (SSAIfConv::PHIInfo &PI : IfConv.PHIs) {
     unsigned Slack = TailTrace.getInstrSlack(*PI.PHI);
     unsigned MaxDepth = Slack + TailTrace.getInstrCycles(*PI.PHI).Depth;
+    unsigned CondMaxDepth = MaxDepth;
+    unsigned PhiCritLimit = CritLimit;
+    unsigned CondCritLimit = CritLimit;
+    auto [LegsCarried, CondCarried] = isLoopCarriedRecurrence(PI, CurrentLoop);
+    if (LegsCarried || CondCarried) {
+      Slack = 0;
+      unsigned LegMinDepth =
+          std::min(TBBTrace.getPHIDepth(*PI.PHI), FBBTrace.getPHIDepth(*PI.PHI));
+      MaxDepth = LegMinDepth;
+      if (!DataDependent)
+        PhiCritLimit = std::min(PhiCritLimit, 1U);
+      if (CondCarried) {
+        CondMaxDepth = LegMinDepth;
+        CondCritLimit = PhiCritLimit;
+      }
+    }
+    EffectivePhiCritLimit = std::min(EffectivePhiCritLimit, PhiCritLimit);
+    EffectiveCondCritLimit = std::min(EffectiveCondCritLimit, CondCritLimit);
     LLVM_DEBUG(dbgs() << "Slack " << Slack << ":\t" << *PI.PHI);
 
     // The condition is pulled into the critical path.
     unsigned CondDepth = adjCycles(BranchDepth, PI.Select.CondCycles);
-    if (CondDepth > MaxDepth) {
-      unsigned Extra = CondDepth - MaxDepth;
+    if (CondDepth > CondMaxDepth) {
+      unsigned Extra = CondDepth - CondMaxDepth;
       LLVM_DEBUG(dbgs() << "Condition adds " << Extra << " cycles.\n");
       if (Extra > Cond.Extra)
         Cond = {Extra, CondDepth};
-      if (Extra > CritLimit) {
-        LLVM_DEBUG(dbgs() << "Exceeds limit of " << CritLimit << '\n');
+      if (Extra > CondCritLimit) {
+        LLVM_DEBUG(dbgs() << "Exceeds limit of " << CondCritLimit << '\n');
         ShouldConvert = false;
       }
     }
@@ -1294,8 +1422,8 @@ bool EarlyIfConverter::shouldConvertIf() {
       LLVM_DEBUG(dbgs() << "TBB data adds " << Extra << " cycles.\n");
       if (Extra > TBlock.Extra)
         TBlock = {Extra, TDepth};
-      if (Extra > CritLimit) {
-        LLVM_DEBUG(dbgs() << "Exceeds limit of " << CritLimit << '\n');
+      if (Extra > PhiCritLimit) {
+        LLVM_DEBUG(dbgs() << "Exceeds limit of " << PhiCritLimit << '\n');
         ShouldConvert = false;
       }
     }
@@ -1308,8 +1436,8 @@ bool EarlyIfConverter::shouldConvertIf() {
       LLVM_DEBUG(dbgs() << "FBB data adds " << Extra << " cycles.\n");
       if (Extra > FBlock.Extra)
         FBlock = {Extra, FDepth};
-      if (Extra > CritLimit) {
-        LLVM_DEBUG(dbgs() << "Exceeds limit of " << CritLimit << '\n');
+      if (Extra > PhiCritLimit) {
+        LLVM_DEBUG(dbgs() << "Exceeds limit of " << PhiCritLimit << '\n');
         ShouldConvert = false;
       }
     }
@@ -1343,19 +1471,22 @@ bool EarlyIfConverter::shouldConvertIf() {
                                         MBB.back().getDebugLoc(), &MBB);
       R << "did not if-convert branch: the condition would add "
         << Cycles{"CondCycles", Cond.Extra} << " to the critical path";
-      if (Cond.Extra > CritLimit)
-        R << " exceeding the limit of " << Cycles{"CritLimit", CritLimit};
+      if (Cond.Extra > EffectiveCondCritLimit)
+        R << " exceeding the limit of "
+          << Cycles{"CritLimit", EffectiveCondCritLimit};
       if (Short.Extra > 0) {
         R << ", and the short leg would add another "
           << Cycles{"ShortCycles", Short.Extra};
-        if (Short.Extra > CritLimit)
-          R << " exceeding the limit of " << Cycles{"CritLimit", CritLimit};
+        if (Short.Extra > EffectivePhiCritLimit)
+          R << " exceeding the limit of "
+            << Cycles{"CritLimit", EffectivePhiCritLimit};
       }
       if (Long.Extra > 0) {
         R << ", and the long leg would add another "
           << Cycles{"LongCycles", Long.Extra};
-        if (Long.Extra > CritLimit)
-          R << " exceeding the limit of " << Cycles{"CritLimit", CritLimit};
+        if (Long.Extra > EffectivePhiCritLimit)
+          R << " exceeding the limit of "
+            << Cycles{"CritLimit", EffectivePhiCritLimit};
       }
       R << ".";
       return R;
