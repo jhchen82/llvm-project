@@ -288,6 +288,7 @@ protected:
   bool UsePreInlinerDecision;
   bool SalvageStaleProfile;
   bool SalvageUnusedProfile;
+  bool DisableSampleAccurate = false;
   SampleProfileInlineOptions InlineOpts;
 
   bool runOnFunction(Function &F, ModuleAnalysisManager &AM);
@@ -2009,6 +2010,7 @@ void SampleProfileLoader::removePseudoProbeInstsDiscriminator(Module &M) {
 
 bool SampleProfileLoader::runOnModule(Module &M, ModuleAnalysisManager &AM,
                                       ProfileSummaryInfo *_PSI) {
+  DisableSampleAccurate = false;
   GUIDToFuncNameMapper Mapper(M, *Reader, GUIDToFuncNameMap);
 
   PSI = _PSI;
@@ -2086,6 +2088,44 @@ bool SampleProfileLoader::runOnModule(Module &M, ModuleAnalysisManager &AM,
          "FuncNameToProfNameMap is not empty when --salvage-unused-profile is "
          "not enabled");
 
+  // For non-probe DWARF AutoFDO profiles, if a significant module (>= 10
+  // defined functions with debug info) has a match rate below
+  // Opts.stale_dwarf_profile_min_match_pct (default 10%), suppress
+  // profile-sample-accurate and SymbolList cold forcing so unmatched functions
+  // keep unknown entry counts (-1) instead of being forced to cold (-Os, entry
+  // count 0).
+  if (Opts.guard_stale_dwarf_profile_accurate &&
+      !FunctionSamples::ProfileIsProbeBased &&
+      (Opts.profile_sample_accurate || Opts.profile_accurate_for_symsinlist ||
+       any_of(M, [](const Function &F) {
+         return !F.isDeclaration() &&
+                F.hasFnAttribute("profile-sample-accurate");
+       }))) {
+    unsigned DefinedFuncs = 0;
+    unsigned MatchedFuncs = 0;
+    for (const Function &F : M) {
+      if (F.isDeclaration() || F.empty() || !F.getSubprogram() ||
+          F.hasAvailableExternallyLinkage())
+        continue;
+      ++DefinedFuncs;
+      if (Reader->getSamplesFor(F))
+        ++MatchedFuncs;
+    }
+    if (DefinedFuncs >= 10 &&
+        MatchedFuncs * 100 <
+            DefinedFuncs * Opts.stale_dwarf_profile_min_match_pct) {
+      DisableSampleAccurate = true;
+      std::string Msg =
+          "DWARF AutoFDO profile matched only " + std::to_string(MatchedFuncs) +
+          " of " + std::to_string(DefinedFuncs) + " functions (<" +
+          std::to_string(Opts.stale_dwarf_profile_min_match_pct) +
+          "%); suppressing profile-sample-accurate cold forcing for unmatched "
+          "functions";
+      M.getContext().diagnose(DiagnosticInfoSampleProfile(
+          M.getModuleIdentifier(), Msg, DS_Remark));
+    }
+  }
+
   bool retval = false;
   for (auto *F : buildFunctionOrder(M, CG)) {
     assert(!F->isDeclaration());
@@ -2118,12 +2158,15 @@ bool SampleProfileLoader::runOnFunction(Function &F,
   // this will be overwritten in emitAnnotations.
   uint64_t initialEntryCount = -1;
 
-  ProfAccForSymsInList = Opts.profile_accurate_for_symsinlist && PSL;
+  ProfAccForSymsInList =
+      Opts.profile_accurate_for_symsinlist && PSL && !DisableSampleAccurate;
   if (Opts.profile_sample_accurate ||
       F.hasFnAttribute("profile-sample-accurate")) {
-    // initialize all the function entry counts to 0. It means all the
-    // functions without profile will be regarded as cold.
-    initialEntryCount = 0;
+    if (!DisableSampleAccurate) {
+      // initialize all the function entry counts to 0. It means all the
+      // functions without profile will be regarded as cold.
+      initialEntryCount = 0;
+    }
     // profile-sample-accurate is a user assertion which has a higher precedence
     // than symbol list. When profile-sample-accurate is on, ignore symbol list.
     ProfAccForSymsInList = false;

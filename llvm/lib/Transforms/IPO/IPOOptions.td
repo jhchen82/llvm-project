@@ -532,6 +532,8 @@ defm : ValueField<"funcspec-max-iters", "unsigned", "10",
 // SampleProfile.cpp
 defm : BoolField<"annotate-sample-profile-inline-phase", "false",
   "Annotate LTO phase (prelink / postlink), or main (no LTO) for sample-profile inline pass name">;
+defm : BoolField<"guard-stale-dwarf-profile-accurate", "true",
+  "Suppress profile-sample-accurate cold forcing when a non-probe DWARF AutoFDO profile matches fewer than -stale-dwarf-profile-min-match-pct percent of functions">;
 defm : ValueField<"hot-func-cutoff-for-staleness-error", "unsigned", "800000",
   "A function is considered hot for staleness error check if its total sample count is above the specified percentile">;
 defm : ValueField<"min-functions-for-staleness-error", "unsigned", "50",
@@ -612,6 +614,8 @@ defm : BoolField<"sample-profile-remove-probe", "false",
   "Remove pseudo-probe after sample profile annotation">;
 defm : BoolField<"sample-profile-top-down-load", "true",
   "Do profile annotation and inlining for functions in top-down order of call graph during sample profile loading. It only works for new pass manager">;
+defm : ValueField<"stale-dwarf-profile-min-match-pct", "unsigned", "10",
+  "Minimum percentage of defined functions with debug info that must match a non-probe DWARF AutoFDO profile to keep profile-sample-accurate enabled">;
 defm : OptionalBoolField<"sample-profile-use-preinliner",
   "Use the preinliner decisions stored in profile context">;
 defm : OptionalBoolField<"sort-profiled-scc-member",
