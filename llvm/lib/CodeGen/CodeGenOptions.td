@@ -569,6 +569,8 @@ defm : OptionalBoolField<"shrink-wrap",
   "Enable the shrink-wrapping pass">;
 defm : BoolField<"shrink-wrap-region-split", "true",
   "Enable splitting of the restore block if possible">;
+defm : BoolField<"shrink-wrap-ignore-noreturn", "true",
+  "Allow shrink-wrapping when non-returning paths branch off inside the frame">;
 // TODO: Remove the old spelling after 2027-05.
 def : AliasOf<"enable-shrink-wrap", "shrink-wrap">;
 

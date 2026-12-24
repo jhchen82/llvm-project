@@ -93,6 +93,9 @@ using namespace llvm;
 
 STATISTIC(NumFunc, "Number of functions");
 STATISTIC(NumCandidates, "Number of shrink-wrapping candidates");
+STATISTIC(NumCandidatesIgnoreNoreturn,
+          "Number of shrink-wrapping candidates unlocked by ignoring "
+          "non-returning paths");
 STATISTIC(NumCandidatesDropped,
           "Number of shrink-wrapping candidates dropped because of frequency");
 
@@ -200,6 +203,13 @@ class ShrinkWrapImpl {
   /// save point further. \return True if restore point is split.
   bool postShrinkWrapping(bool HasCandidate, MachineFunction &MF,
                           RegScavenger *RS);
+
+  /// Fallback shrink-wrapping for functions with non-returning dead-end paths
+  /// (such as __stack_chk_fail, abort, or trap) that prevent standard
+  /// MachinePostDominatorTree from finding a single post-dominator.
+  bool tryShrinkWrapIgnoringNoreturn(
+      const ReversePostOrderTraversal<MachineBasicBlock *> &RPOT,
+      MachineFunction &MF, RegScavenger *RS);
 
   /// This function analyzes if the restore point can split to create a new
   /// restore point. This function collects
@@ -937,6 +947,197 @@ bool ShrinkWrapImpl::performShrinkWrapping(
   return true;
 }
 
+bool ShrinkWrapImpl::tryShrinkWrapIgnoringNoreturn(
+    const ReversePostOrderTraversal<MachineBasicBlock *> &RPOT,
+    MachineFunction &MF, RegScavenger *RS) {
+  if (!getCodeGenOptions(MF).shrink_wrap_ignore_noreturn ||
+      MF.usesWindowsUnwindInfo())
+    return false;
+
+  // Fast exit: if the entry block itself is dirty or special, no non-entry
+  // Save point can dominate it.
+  if (Entry->isEHPad() || Entry->isEHFuncletEntry() ||
+      Entry->isInlineAsmBrIndirectTarget())
+    return false;
+  for (const MachineInstr &MI : *Entry)
+    if (useOrDefCSROrFI(MI, RS, /*StackAddressUsed=*/false))
+      return false;
+
+  // Compute blocks that can reach at least one return block (including tail
+  // calls, which are marked isReturnBlock()).
+  SmallPtrSet<const MachineBasicBlock *, 32> CanReachReturn;
+  SmallVector<const MachineBasicBlock *, 32> RevWorklist;
+  for (const MachineBasicBlock &MBB : MF) {
+    if (MBB.isEHFuncletEntry() || MBB.isInlineAsmBrIndirectTarget())
+      return false;
+    if (MBB.isReturnBlock() && CanReachReturn.insert(&MBB).second)
+      RevWorklist.push_back(&MBB);
+  }
+  if (RevWorklist.empty())
+    return false;
+
+  while (!RevWorklist.empty()) {
+    const MachineBasicBlock *Cur = RevWorklist.pop_back_val();
+    for (const MachineBasicBlock *Pred : Cur->predecessors())
+      if (CanReachReturn.insert(Pred).second)
+        RevWorklist.push_back(Pred);
+  }
+
+  // Only needed when the function has at least one reachable non-returning
+  // block.
+  bool HasNoreturnBlock = false;
+  for (MachineBasicBlock *MBB : RPOT) {
+    if (!CanReachReturn.contains(MBB)) {
+      HasNoreturnBlock = true;
+      break;
+    }
+  }
+  if (!HasNoreturnBlock)
+    return false;
+
+  // Collect dirty blocks using the same criteria as performShrinkWrapping().
+  BitVector LocalStackAddrUsed(MF.getNumBlockIDs(), true);
+  SmallPtrSet<MachineBasicBlock *, 16> DirtyBBs;
+  SmallVector<MachineBasicBlock *, 16> DirtyList;
+  for (MachineBasicBlock *MBB : RPOT) {
+    if (MBB->isEHPad()) {
+      if (DirtyBBs.insert(MBB).second)
+        DirtyList.push_back(MBB);
+      LocalStackAddrUsed[MBB->getNumber()] = true;
+      continue;
+    }
+    bool StackAddressUsed = false;
+    for (const MachineBasicBlock *Pred : MBB->predecessors()) {
+      if (LocalStackAddrUsed.test(Pred->getNumber())) {
+        StackAddressUsed = true;
+        break;
+      }
+    }
+    for (const MachineInstr &MI : *MBB) {
+      if (useOrDefCSROrFI(MI, RS, StackAddressUsed)) {
+        if (DirtyBBs.insert(MBB).second)
+          DirtyList.push_back(MBB);
+        StackAddressUsed = true;
+        break;
+      }
+    }
+    LocalStackAddrUsed[MBB->getNumber()] = StackAddressUsed;
+  }
+  if (DirtyList.empty())
+    return false;
+
+  // Save must dominate ALL dirty blocks (including non-returning blocks so
+  // stack alignment, CSR saves, and DWARF CFI remain valid on crash/unwind).
+  MachineBasicBlock *CandSave = DirtyList[0];
+  for (MachineBasicBlock *MBB : llvm::drop_begin(DirtyList)) {
+    CandSave = MDT->findNearestCommonDominator(CandSave, MBB);
+    if (!CandSave || CandSave == Entry)
+      return false;
+  }
+
+  const TargetFrameLowering *TFI = MF.getSubtarget().getFrameLowering();
+  auto LiftSave = [&](MachineBasicBlock *BB) -> MachineBasicBlock * {
+    while (BB && BB != Entry &&
+           (MLI->getLoopFor(BB) || EntryFreq < MBFI->getBlockFreq(BB) ||
+            !TFI->canUseAsPrologue(*BB))) {
+      SmallVector<MachineBasicBlock *, 4> Preds;
+      for (MachineBasicBlock *PBB : BB->predecessors())
+        if (MDT->isReachableFromEntry(PBB))
+          Preds.push_back(PBB);
+      if (Preds.empty())
+        return nullptr;
+      BB = FindIDom<>(*BB, Preds, *MDT);
+    }
+    return BB;
+  };
+
+  CandSave = LiftSave(CandSave);
+  if (!CandSave || CandSave == Entry || CandSave->isEHPad())
+    return false;
+
+  // Find all return blocks reachable from CandSave.
+  SmallPtrSet<MachineBasicBlock *, 32> ReachFromSave;
+  SmallVector<MachineBasicBlock *, 32> FwdWorklist;
+  ReachFromSave.insert(CandSave);
+  FwdWorklist.push_back(CandSave);
+  SmallVector<MachineBasicBlock *, 4> ReachableReturns;
+  while (!FwdWorklist.empty()) {
+    MachineBasicBlock *Cur = FwdWorklist.pop_back_val();
+    if (Cur->isReturnBlock())
+      ReachableReturns.push_back(Cur);
+    for (MachineBasicBlock *Succ : Cur->successors())
+      if (ReachFromSave.insert(Succ).second)
+        FwdWorklist.push_back(Succ);
+  }
+  if (ReachableReturns.empty())
+    return false;
+
+  // Currently pick a single return block when all returning paths from
+  // CandSave converge to it.
+  if (ReachableReturns.size() != 1)
+    return false;
+  MachineBasicBlock *CandRestore = ReachableReturns[0];
+
+  // Ensure CandRestore itself is a clean single-exit return block distinct from
+  // CandSave (so epilogue insertion never precedes a branch to a non-returning
+  // block and PEI::updateLiveness never walks past Restore into FrameRegion).
+  if (CandRestore == CandSave || !CandRestore->succ_empty() ||
+      CandRestore->isEHPad() || MLI->getLoopFor(CandRestore) ||
+      EntryFreq < MBFI->getBlockFreq(CandRestore) ||
+      !TFI->canUseAsEpilogue(*CandRestore))
+    return false;
+  for (const MachineInstr &Terminator : CandRestore->terminators())
+    if (useOrDefCSROrFI(Terminator, RS, /*StackAddressUsed=*/true))
+      return false;
+
+  // Verify exact region isolation:
+  // 1. CleanRegion = reachable from Entry without crossing CandSave.
+  // 2. ReachFromSave = reachable from CandSave (CandRestore has no successors,
+  //    so ReachFromSave is the entire framed region).
+  assert(CandRestore->succ_empty() &&
+         "CandRestore must be a single-exit block");
+  SmallPtrSet<const MachineBasicBlock *, 32> CleanRegion;
+  SmallVector<const MachineBasicBlock *, 32> CleanWL;
+  if (Entry != CandSave && CleanRegion.insert(Entry).second)
+    CleanWL.push_back(Entry);
+  while (!CleanWL.empty()) {
+    const MachineBasicBlock *Cur = CleanWL.pop_back_val();
+    for (const MachineBasicBlock *Succ : Cur->successors())
+      if (Succ != CandSave && CleanRegion.insert(Succ).second)
+        CleanWL.push_back(Succ);
+  }
+
+  // Require at least one return block in CleanRegion so shrink-wrapping
+  // actually bypasses the prologue on a fast path, and reject if CleanRegion
+  // contains any non-returning block: post-PEI BranchFolding tail-merging does
+  // not partition framed vs. frameless blocks on non-Windows targets, so it
+  // could otherwise merge a clean dead-end block with a framed dead-end block
+  // and create incompatible incoming DWARF CFI states.
+  bool HasCleanReturn = false;
+  for (const MachineBasicBlock *MBB : CleanRegion) {
+    if (!CanReachReturn.contains(MBB))
+      return false;
+    if (MBB->isReturnBlock())
+      HasCleanReturn = true;
+  }
+  if (!HasCleanReturn)
+    return false;
+
+  if (!ReachFromSave.contains(CandRestore))
+    return false;
+  for (MachineBasicBlock *MBB : ReachFromSave)
+    if (CleanRegion.contains(MBB))
+      return false;
+  for (MachineBasicBlock *Dirty : DirtyList)
+    if (!ReachFromSave.contains(Dirty))
+      return false;
+
+  Save = CandSave;
+  Restore = CandRestore;
+  ++NumCandidatesIgnoreNoreturn;
+  return true;
+}
+
 bool ShrinkWrapImpl::run(MachineFunction &MF) {
   LLVM_DEBUG(dbgs() << "**** Analysing " << MF.getName() << '\n');
 
@@ -968,6 +1169,8 @@ bool ShrinkWrapImpl::run(MachineFunction &MF) {
   bool HasCandidate = performShrinkWrapping(RPOT, RS.get());
   StackAddressUsedBlockInfo.clear();
   Changed = postShrinkWrapping(HasCandidate, MF, RS.get());
+  if (!HasCandidate && !Changed)
+    HasCandidate = tryShrinkWrapIgnoringNoreturn(RPOT, MF, RS.get());
   if (!HasCandidate && !Changed)
     return false;
   if (!ArePointsInteresting())
