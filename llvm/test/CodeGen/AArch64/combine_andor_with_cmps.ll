@@ -9,10 +9,9 @@
 define i1 @test1(float %arg1, float %arg2, float %arg3) #0 {
 ; CHECK-LABEL: test1:
 ; CHECK:       // %bb.0:
-; CHECK-NEXT:    fcmp s0, s2
-; CHECK-NEXT:    cset w8, mi
 ; CHECK-NEXT:    fcmp s1, s2
-; CHECK-NEXT:    csinc w0, w8, wzr, pl
+; CHECK-NEXT:    fccmp s0, s2, #8, pl
+; CHECK-NEXT:    cset w0, mi
 ; CHECK-NEXT:    ret
   %cmp1 = fcmp olt float %arg1, %arg3
   %cmp2 = fcmp olt float %arg2, %arg3
@@ -23,10 +22,9 @@ define i1 @test1(float %arg1, float %arg2, float %arg3) #0 {
 define i1 @test2(double %arg1, double %arg2, double %arg3) #0 {
 ; CHECK-LABEL: test2:
 ; CHECK:       // %bb.0:
-; CHECK-NEXT:    fcmp d0, d2
-; CHECK-NEXT:    cset w8, gt
 ; CHECK-NEXT:    fcmp d1, d2
-; CHECK-NEXT:    csinc w0, w8, wzr, le
+; CHECK-NEXT:    fccmp d0, d2, #0, le
+; CHECK-NEXT:    cset w0, gt
 ; CHECK-NEXT:    ret
   %cmp1 = fcmp ogt double %arg1, %arg3
   %cmp2 = fcmp ogt double %arg2, %arg3

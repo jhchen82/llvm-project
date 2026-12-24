@@ -22589,11 +22589,17 @@ static SDValue performANDORDUPNOTCombine(SDNode *N, SelectionDAG &DAG) {
   return DAG.getNode(Opc, DL, VT, X, Not);
 }
 
+static SDValue performANDORSETCCCombine(SDNode *N,
+                                        TargetLowering::DAGCombinerInfo &DCI);
+
 static SDValue performORCombine(SDNode *N,
                                 TargetLowering::DAGCombinerInfo &DCI) {
   SelectionDAG &DAG = DCI.DAG;
 
   if (SDValue R = performANDORCSELCombine(N, DAG))
+    return R;
+
+  if (SDValue R = performANDORSETCCCombine(N, DCI))
     return R;
 
   if (SDValue R = tryCombineToREV(N, DAG, DCI))
@@ -22755,42 +22761,78 @@ static SDValue performSVEAndCombine(SDNode *N,
   return SDValue();
 }
 
-// Transform and(fcmp(a, b), fcmp(c, d)) into fccmp(fcmp(a, b), c, d)
-static SDValue performANDSETCCCombine(SDNode *N,
-                                      TargetLowering::DAGCombinerInfo &DCI) {
+static bool hasFPSetCCLeaf(SDValue V, unsigned &LeafCount, unsigned Depth = 0) {
+  unsigned Opc = V.getOpcode();
+  if (Opc == ISD::SETCC) {
+    ++LeafCount;
+    return V.getOperand(0).getValueType().isFloatingPoint();
+  }
+  if (Depth > 6 || LeafCount > 8)
+    return false;
+  if (Opc == ISD::AND || Opc == ISD::OR) {
+    bool HasL = hasFPSetCCLeaf(V.getOperand(0), LeafCount, Depth + 1);
+    if (LeafCount > 8)
+      return false;
+    bool HasR = hasFPSetCCLeaf(V.getOperand(1), LeafCount, Depth + 1);
+    return (HasL || HasR) && LeafCount <= 8;
+  }
+  return false;
+}
 
-  // This function performs an optimization on a specific pattern involving
-  // an AND operation and SETCC (Set Condition Code) node.
+// Transform a conjunction/disjunction tree of comparisons involving floating-
+// point SETCCs (e.g. and(fcmp, fcmp) or 4-way FP struct equality) into a
+// cmp/fcmp + ccmp/fccmp chain feeding a canonical boolean CSEL (cset).
+static SDValue performANDORSETCCCombine(SDNode *N,
+                                        TargetLowering::DAGCombinerInfo &DCI) {
+  if (DCI.isBeforeLegalize())
+    return SDValue();
 
-  SDValue SetCC = N->getOperand(0);
   EVT VT = N->getValueType(0);
+  if (VT != MVT::i32 && VT != MVT::i64)
+    return SDValue();
+
+  SDValue Val(N, 0);
+  unsigned LeafCount = 0;
+  if (!N->hasOneUse() || !hasFPSetCCLeaf(Val, LeafCount) || LeafCount > 8)
+    return SDValue();
+
   SelectionDAG &DAG = DCI.DAG;
+  SDNode *U = *N->user_begin();
+  unsigned UOpc = U->getOpcode();
+  const auto &TLI =
+      static_cast<const AArch64TargetLowering &>(DAG.getTargetLoweringInfo());
+  const auto &ST = DAG.getSubtarget<AArch64Subtarget>();
 
-  // Checks if the current node (N) is used by any SELECT instruction and
-  // returns an empty SDValue to avoid applying the optimization to prevent
-  // incorrect results
-  for (auto U : N->users())
-    if (U->getOpcode() == ISD::SELECT)
+  // Defer to a parent node that can consume N directly as its condition or as
+  // part of a larger conjunction/disjunction tree.
+  if (UOpc == ISD::BRCOND || UOpc == ISD::BR_CC || UOpc == ISD::SELECT_CC ||
+      UOpc == ISD::SETCC)
+    return SDValue();
+  if (UOpc == ISD::SELECT && U->getOperand(0) == Val) {
+    EVT SelVT = U->getValueType(0);
+    if (!SelVT.isScalableVector() &&
+        !TLI.useSVEForFixedLengthVectorVT(SelVT, !ST.isNeonAvailable()))
       return SDValue();
-
-  // Check if the operand is a SETCC node with floating-point comparison
-  if (SetCC.getOpcode() == ISD::SETCC &&
-      SetCC.getOperand(0).getValueType() == MVT::f32) {
-
-    SDValue Cmp;
-    AArch64CC::CondCode CC;
-
-    // Check if the DAG is after legalization and if we can emit the conjunction
-    if (!DCI.isBeforeLegalize() &&
-        (Cmp = emitConjunction(DAG, SDValue(N, 0), CC))) {
-
-      AArch64CC::CondCode InvertedCC = AArch64CC::getInvertedCondCode(CC);
-
-      SDLoc DL(N);
-      return DAG.getNode(AArch64ISD::CSINC, DL, VT, DAG.getConstant(0, DL, VT),
-                         DAG.getConstant(0, DL, VT),
-                         getCondCode(DAG, InvertedCC), Cmp);
+  }
+  if (UOpc == ISD::AND || UOpc == ISD::OR) {
+    unsigned ParentLeaves = 0;
+    bool DummyCanNegate, DummyMustBeFirst, DummyPreferFirst;
+    if (hasFPSetCCLeaf(SDValue(U, 0), ParentLeaves) && ParentLeaves <= 8 &&
+        canEmitConjunction(DAG, SDValue(U, 0), DummyCanNegate,
+                           DummyMustBeFirst, DummyPreferFirst, false)) {
+      DCI.AddToWorklist(U);
+      return SDValue();
     }
+  }
+
+  SDValue Cmp;
+  AArch64CC::CondCode CC;
+  if ((Cmp = emitConjunction(DAG, Val, CC))) {
+    AArch64CC::CondCode InvertedCC = AArch64CC::getInvertedCondCode(CC);
+    SDLoc DL(N);
+    return DAG.getNode(AArch64ISD::CSEL, DL, VT, DAG.getConstant(0, DL, VT),
+                       DAG.getConstant(1, DL, VT), getCondCode(DAG, InvertedCC),
+                       Cmp);
   }
   return SDValue();
 }
@@ -22850,7 +22892,7 @@ static SDValue performANDCombine(SDNode *N,
   if (SDValue R = performANDORCSELCombine(N, DAG))
     return R;
 
-  if (SDValue R = performANDSETCCCombine(N,DCI))
+  if (SDValue R = performANDORSETCCCombine(N, DCI))
     return R;
 
   if (SDValue R = performANDORDUPNOTCombine(N, DAG))
