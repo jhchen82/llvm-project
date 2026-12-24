@@ -5349,6 +5349,103 @@ InstructionCost AArch64TTIImpl::getArithmeticInstrCost(
       return 0;
   }
 
+  // Scalar i1 and/or trees of single-use comparisons in the same basic block
+  // fold into AArch64 cmp/fcmp + ccmp/fccmp chains, so the logical combinator
+  // itself emits no extra instructions (0 throughput / code-size cost; keep
+  // non-zero latency cost since ccmp chains serialize on NZCV). Match
+  // AArch64ISelLowering's root-level canEmitConjunction check by walking up to
+  // the tree root first.
+  if (CostKind != TTI::TCK_Latency && CtxI && CtxI->getOpcode() == Opcode &&
+      Ty->isIntegerTy(1) &&
+      (Opcode == Instruction::And || Opcode == Instruction::Or) &&
+      CtxI->getNumOperands() == 2) {
+    const Instruction *Root = CtxI;
+    unsigned UpSteps = 0;
+    while (Root->hasOneUse()) {
+      const auto *UserI = dyn_cast<Instruction>(*Root->user_begin());
+      if (!UserI || UserI->getParent() != CtxI->getParent() ||
+          (UserI->getOpcode() != Instruction::And &&
+           UserI->getOpcode() != Instruction::Or) ||
+          !UserI->getType()->isIntegerTy(1))
+        break;
+      if (++UpSteps > 6) {
+        Root = nullptr;
+        break;
+      }
+      Root = UserI;
+    }
+    const Instruction *RootUser =
+        (Root && Root->hasOneUse())
+            ? dyn_cast<Instruction>(*Root->user_begin())
+            : nullptr;
+    bool DirectFlagConsumer = false;
+    bool BoolMaterializeConsumer = false;
+    if (RootUser && RootUser->getParent() == CtxI->getParent()) {
+      if (auto *BI = dyn_cast<CondBrInst>(RootUser))
+        DirectFlagConsumer = BI->getCondition() == Root;
+      else if (auto *SI = dyn_cast<SelectInst>(RootUser))
+        DirectFlagConsumer =
+            SI->getCondition() == Root && !SI->getType()->isVectorTy();
+      else if (isa<ICmpInst>(RootUser))
+        DirectFlagConsumer = true;
+      else if (isa<ReturnInst, ZExtInst, SExtInst>(RootUser))
+        BoolMaterializeConsumer = true;
+    }
+    if (DirectFlagConsumer || BoolMaterializeConsumer) {
+      bool HasFP = false;
+      unsigned LeafCount = 0;
+      auto CanFoldCCMP = [&](auto &Self, const Value *V, bool &CanNegate,
+                             bool &MustBeFirst, bool WillNegate,
+                             unsigned Depth) -> bool {
+        auto *I = dyn_cast<Instruction>(V);
+        if (!I || I->getParent() != CtxI->getParent() || !I->hasOneUse())
+          return false;
+        if (auto *CI = dyn_cast<CmpInst>(I)) {
+          if (++LeafCount > 8)
+            return false;
+          Type *OpTy = CI->getOperand(0)->getType();
+          if (OpTy->isVectorTy() || OpTy->isFP128Ty() ||
+              (OpTy->isIntegerTy() && OpTy->getIntegerBitWidth() > 64))
+            return false;
+          if (isa<FCmpInst>(CI))
+            HasFP = true;
+          CanNegate = true;
+          MustBeFirst = false;
+          return true;
+        }
+        if (Depth > 6 || LeafCount > 8)
+          return false;
+        unsigned IOpc = I->getOpcode();
+        if (IOpc != Instruction::And && IOpc != Instruction::Or)
+          return false;
+        bool IsOR = IOpc == Instruction::Or;
+        bool CanNegL = false, MustFirstL = false;
+        bool CanNegR = false, MustFirstR = false;
+        if (!Self(Self, I->getOperand(0), CanNegL, MustFirstL, IsOR,
+                  Depth + 1) ||
+            !Self(Self, I->getOperand(1), CanNegR, MustFirstR, IsOR, Depth + 1))
+          return false;
+        if (MustFirstL && MustFirstR)
+          return false;
+        if (IsOR) {
+          if (!CanNegL && !CanNegR)
+            return false;
+          CanNegate = WillNegate && CanNegL && CanNegR;
+          MustBeFirst = !CanNegate;
+        } else {
+          CanNegate = false;
+          MustBeFirst = MustFirstL || MustFirstR;
+        }
+        return true;
+      };
+      bool DummyCanNeg = false, DummyMustFirst = false;
+      if (CanFoldCCMP(CanFoldCCMP, Root, DummyCanNeg, DummyMustFirst, false,
+                      0) &&
+          (DirectFlagConsumer || HasFP))
+        return 0;
+    }
+  }
+
   // Legalize the type.
   std::pair<InstructionCost, MVT> LT = getTypeLegalizationCost(Ty);
 
