@@ -2505,7 +2505,13 @@ bool AArch64InstrInfo::substituteCmpToZero(
   if (!canInstrSubstituteCmpInstr(*MI, CmpInstr, TRI))
     return false;
 
-  // Update the instruction to set NZCV.
+  // Update the instruction to set NZCV. If MI was already flag-setting,
+  // intervening instructions may have marked NZCV as killed before CmpInstr.
+  if (NewOpc == MI->getOpcode()) {
+    for (MachineInstr &I :
+         make_range(std::next(MI->getIterator()), CmpInstr.getIterator()))
+      I.clearRegisterKills(AArch64::NZCV, &TRI);
+  }
   MI->setDesc(get(NewOpc));
   CmpInstr.eraseFromParent();
   updateOperandRegClass(*MI);
