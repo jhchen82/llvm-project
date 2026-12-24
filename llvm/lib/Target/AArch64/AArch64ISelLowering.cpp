@@ -27025,13 +27025,54 @@ static SDValue performSTNT1Combine(SDNode *N, SelectionDAG &DAG) {
 ///   movi v0.2d, #0
 ///   str q0, [x0]
 ///
-static SDValue replaceZeroVectorStore(SelectionDAG &DAG, StoreSDNode &St) {
+static SDValue replaceZeroVectorStore(SelectionDAG &DAG, StoreSDNode &St,
+                                      const AArch64Subtarget *Subtarget) {
   SDValue StVal = St.getValue();
   EVT VT = StVal.getValueType();
 
   // Avoid scalarizing zero splat stores for scalable vectors.
   if (VT.isScalableVector())
     return SDValue();
+
+  // Replace a 64-bit all-zero vector store with a single i64 zero store when
+  // every transitive user (looking through bitcasts) of the underlying zero
+  // vector is a simple non-nontemporal store: the zero materialization
+  // (movi d0, #0) becomes dead, no FPR register is needed, and the resulting
+  // str xzr can pair with adjacent GPR stores (e.g. stp xzr, xN). Requiring
+  // all uses to be stores avoids disrupting a live zero FPR that could pair
+  // into stp d0, d1. Use Constant(0) (not CopyFromReg XZR) so DAGCombiner
+  // store merging, forwarding, and redundant-store elimination still apply.
+  auto AllUsesAreZeroStores = [](SDValue Val) {
+    Val = peekThroughBitcasts(Val);
+    SmallPtrSet<SDNode *, 8> Visited;
+    SmallVector<SDNode *, 8> Worklist = {Val.getNode()};
+    Visited.insert(Val.getNode());
+    while (!Worklist.empty()) {
+      SDNode *Cur = Worklist.pop_back_val();
+      for (SDNode *U : Cur->users()) {
+        if (U->getOpcode() == ISD::BITCAST) {
+          if (Visited.insert(U).second)
+            Worklist.push_back(U);
+          continue;
+        }
+        auto *UseSt = dyn_cast<StoreSDNode>(U);
+        if (!UseSt || UseSt->getValue().getNode() != Cur ||
+            !UseSt->isSimple() || UseSt->isTruncatingStore() ||
+            UseSt->isIndexed() || UseSt->isNonTemporal())
+          return false;
+      }
+    }
+    return true;
+  };
+  if (VT.is64BitVector() && St.isSimple() && !St.isTruncatingStore() &&
+      !St.isNonTemporal() &&
+      (!Subtarget->requiresStrictAlign() || St.getAlign() >= Align(8)) &&
+      ISD::isConstantSplatVectorAllZeros(StVal) &&
+      AllUsesAreZeroStores(StVal)) {
+    SDLoc DL(&St);
+    return DAG.getStore(St.getChain(), DL, DAG.getConstant(0, DL, MVT::i64),
+                        St.getBasePtr(), St.getMemOperand());
+  }
 
   // It is beneficial to scalarize a zero splat store for 2 or 3 i64 elements or
   // 2, 3 or 4 i32 elements.
@@ -27162,7 +27203,7 @@ static SDValue splitStores(SDNode *N, TargetLowering::DAGCombinerInfo &DCI,
   // If we get a splat of zeros, convert this vector store to a store of
   // scalars. They will be merged into store pairs of xzr thereby removing one
   // instruction and one register.
-  if (SDValue ReplacedZeroSplat = replaceZeroVectorStore(DAG, *S))
+  if (SDValue ReplacedZeroSplat = replaceZeroVectorStore(DAG, *S, Subtarget))
     return ReplacedZeroSplat;
 
   // FIXME: The logic for deciding if an unaligned store should be split should

@@ -1972,15 +1972,10 @@ entry:
 
 ; Like merge_zr32, but with 2-vector type.
 define void @merge_zr32_2vec(ptr %p) {
-; NOSTRICTALIGN-LABEL: merge_zr32_2vec:
-; NOSTRICTALIGN:       // %bb.0: // %entry
-; NOSTRICTALIGN-NEXT:    str xzr, [x0]
-; NOSTRICTALIGN-NEXT:    ret
-;
-; STRICTALIGN-LABEL: merge_zr32_2vec:
-; STRICTALIGN:       // %bb.0: // %entry
-; STRICTALIGN-NEXT:    stp wzr, wzr, [x0]
-; STRICTALIGN-NEXT:    ret
+; CHECK-LABEL: merge_zr32_2vec:
+; CHECK:       // %bb.0: // %entry
+; CHECK-NEXT:    str xzr, [x0]
+; CHECK-NEXT:    ret
 entry:
   store <2 x i32> zeroinitializer, ptr %p
   ret void
@@ -2023,15 +2018,10 @@ entry:
 
 ; Like merge_zr32, but with 2-vector float type.
 define void @merge_zr32_2vecf(ptr %p) {
-; NOSTRICTALIGN-LABEL: merge_zr32_2vecf:
-; NOSTRICTALIGN:       // %bb.0: // %entry
-; NOSTRICTALIGN-NEXT:    str xzr, [x0]
-; NOSTRICTALIGN-NEXT:    ret
-;
-; STRICTALIGN-LABEL: merge_zr32_2vecf:
-; STRICTALIGN:       // %bb.0: // %entry
-; STRICTALIGN-NEXT:    stp wzr, wzr, [x0]
-; STRICTALIGN-NEXT:    ret
+; CHECK-LABEL: merge_zr32_2vecf:
+; CHECK:       // %bb.0: // %entry
+; CHECK-NEXT:    str xzr, [x0]
+; CHECK-NEXT:    ret
 entry:
   store <2 x float> zeroinitializer, ptr %p
   ret void
