@@ -52,10 +52,12 @@
 #include "llvm/CodeGen/RegAllocPriorityAdvisor.h"
 #include "llvm/CodeGen/RegAllocRegistry.h"
 #include "llvm/CodeGen/RegisterClassInfo.h"
+#include "llvm/CodeGen/ShrinkWrap.h"
 #include "llvm/CodeGen/SlotIndexes.h"
 #include "llvm/CodeGen/SpillPlacement.h"
 #include "llvm/CodeGen/Spiller.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
+#include "llvm/CodeGen/TargetLowering.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/CodeGen/VirtRegMap.h"
@@ -140,6 +142,9 @@ static cl::opt<bool> GreedyReverseLocalAssignment(
     cl::desc("Reverse allocation order of local live ranges, such that "
              "shorter local live ranges will tend to be allocated first"),
     cl::Hidden);
+
+STATISTIC(NumAvoidedColdCSRHints,
+          "Number of cold callee-saved register hints avoided");
 
 static cl::opt<unsigned> SplitThresholdForRegWithHint(
     "split-threshold-for-reg-with-hint",
@@ -542,17 +547,28 @@ MCRegister RAGreedy::tryAssign(const LiveInterval &VirtReg,
                                SmallVectorImpl<Register> &NewVRegs,
                                const SmallVirtRegSet &FixedRegisters) {
   MCRegister PhysReg;
+  MCRegister DeferredCSRHint;
   for (auto I = Order.begin(), E = Order.end(); I != E && !PhysReg; ++I) {
     assert(*I);
     if (!Matrix->checkInterference(VirtReg, *I)) {
-      if (I.isHint())
+      if (I.isHint()) {
+        if (shouldAvoidCSRHint(VirtReg, *I)) {
+          if (!DeferredCSRHint)
+            DeferredCSRHint = *I;
+          continue;
+        }
         return *I;
-      else
+      } else if (DeferredCSRHint && usesCalleeSavedReg(VirtReg, *I)) {
+        continue;
+      } else {
         PhysReg = *I;
+      }
     }
   }
   if (!PhysReg.isValid())
-    return PhysReg;
+    return DeferredCSRHint;
+  if (DeferredCSRHint)
+    ++NumAvoidedColdCSRHints;
 
   // PhysReg is available, but there may be a better choice.
 
@@ -561,21 +577,32 @@ MCRegister RAGreedy::tryAssign(const LiveInterval &VirtReg,
   if (Register Hint = MRI->getSimpleHint(VirtReg.reg()))
     if (Order.isHint(Hint)) {
       MCRegister PhysHint = Hint.asMCReg();
-      LLVM_DEBUG(dbgs() << "missed hint " << printReg(PhysHint, TRI) << '\n');
-
-      if (EvictAdvisor->canEvictHintInterference(VirtReg, PhysHint,
-                                                 FixedRegisters)) {
-        evictInterference(VirtReg, PhysHint, NewVRegs);
-        return PhysHint;
+      bool AvoidHint = false;
+      if (PhysHint != PhysReg && !usesCalleeSavedReg(VirtReg, PhysReg)) {
+        if (PhysHint == DeferredCSRHint) {
+          AvoidHint = true;
+        } else if (shouldAvoidCSRHint(VirtReg, PhysHint)) {
+          AvoidHint = true;
+          ++NumAvoidedColdCSRHints;
+        }
       }
+      if (!AvoidHint) {
+        LLVM_DEBUG(dbgs() << "missed hint " << printReg(PhysHint, TRI) << '\n');
 
-      // We can also split the virtual register in cold blocks.
-      if (trySplitAroundHintReg(PhysHint, VirtReg, NewVRegs, Order))
-        return MCRegister();
+        if (EvictAdvisor->canEvictHintInterference(VirtReg, PhysHint,
+                                                   FixedRegisters)) {
+          evictInterference(VirtReg, PhysHint, NewVRegs);
+          return PhysHint;
+        }
 
-      // Record the missed hint, we may be able to recover
-      // at the end if the surrounding allocation changed.
-      SetOfBrokenHints.insert(&VirtReg);
+        // We can also split the virtual register in cold blocks.
+        if (trySplitAroundHintReg(PhysHint, VirtReg, NewVRegs, Order))
+          return MCRegister();
+
+        // Record the missed hint, we may be able to recover
+        // at the end if the surrounding allocation changed.
+        SetOfBrokenHints.insert(&VirtReg);
+      }
     }
 
   // Try to evict interference from a cheaper alternative.
@@ -2627,6 +2654,96 @@ BlockFrequency RAGreedy::getBrokenHintFreq(const HintsInfo &List,
   return Cost;
 }
 
+bool RAGreedy::usesCalleeSavedReg(const LiveInterval &VirtReg,
+                                  MCRegister PhysReg) const {
+  if (!VirtReg.hasSubRanges())
+    return RegClassInfo->getLastCalleeSavedAlias(PhysReg).isValid();
+  for (MCRegUnitMaskIterator Units(PhysReg, TRI); Units.isValid(); ++Units) {
+    MCRegUnit Unit = (*Units).first;
+    LaneBitmask Mask = (*Units).second;
+    if (llvm::none_of(VirtReg.subranges(),
+                      [&](const LiveInterval::SubRange &S) {
+                        return (S.LaneMask & Mask).any();
+                      }))
+      continue;
+    if (RegClassInfo->getCalleeSavedAlias(Unit))
+      return true;
+  }
+  return false;
+}
+
+bool RAGreedy::isBlockCleanOfCSRs(const MachineBasicBlock &MBB) {
+  SlotIndex Start = Indexes->getMBBStartIdx(&MBB);
+  SlotIndex End = Indexes->getMBBEndIdx(&MBB);
+  if (Start == End)
+    return true;
+  if (const MCPhysReg *CSReg = MRI->getCalleeSavedRegs()) {
+    for (; *CSReg; ++CSReg) {
+      if (!Matrix->isPhysRegUsed(*CSReg))
+        continue;
+      if (Matrix->checkInterference(Start, End, *CSReg))
+        return false;
+    }
+  }
+  return true;
+}
+
+bool RAGreedy::shouldAvoidCSRHint(const LiveInterval &VirtReg,
+                                  MCRegister PhysReg,
+                                  const HintsInfo *PrecomputedInfo) {
+  if (!EntryCanShrinkWrap || !CSRCost.getFrequency() ||
+      !usesCalleeSavedReg(VirtReg, PhysReg))
+    return false;
+
+  HintsInfo LocalInfo;
+  const HintsInfo *Info = PrecomputedInfo;
+  if (!Info) {
+    collectHintInfo(VirtReg.reg(), LocalInfo);
+    Info = &LocalInfo;
+  }
+  const MachineBasicBlock *Entry = &MF->front();
+  BlockFrequency CopyFreq(0);
+  for (const HintInfo &HI : *Info) {
+    if (!TRI->regsOverlap(HI.PhysReg, PhysReg))
+      continue;
+    // If a virtual-reg hint already holds a CSR in a sibling branch whose
+    // common dominator with PreExistingSave is Entry, shrink-wrapping cannot
+    // leave Entry regardless of this live range.
+    if (PreExistingSave && HI.Reg.isVirtual() &&
+        DomTree->findNearestCommonDominator(PreExistingSave, HI.MBB) == Entry)
+      return false;
+    CopyFreq += MBFI->getBlockFreq(HI.MBB);
+  }
+  if (CopyFreq == BlockFrequency(0) || CopyFreq >= CSRCost)
+    return false;
+
+  const MachineBasicBlock *HotMBB = nullptr;
+  BlockFrequency HotFreq(0);
+  bool HotIneligible = false;
+  for (const MachineInstr &MI : MRI->reg_nodbg_instructions(VirtReg.reg())) {
+    const MachineBasicBlock *MBB = MI.getParent();
+    BlockFrequency F = MBFI->getBlockFreq(MBB);
+    if (F < HotFreq)
+      continue;
+    bool Ineligible =
+        Loops->getLoopFor(MBB) ||
+        (PreExistingSave && DomTree->dominates(PreExistingSave, MBB));
+    if (F > HotFreq || (F == HotFreq && Ineligible && !HotIneligible)) {
+      HotFreq = F;
+      HotMBB = MBB;
+      HotIneligible = Ineligible;
+    }
+  }
+  if (!HotMBB || HotIneligible || CopyFreq >= HotFreq)
+    return false;
+
+  if (!isBlockCleanOfCSRs(*Entry) ||
+      (HotMBB != Entry && !isBlockCleanOfCSRs(*HotMBB)))
+    return false;
+
+  return true;
+}
+
 /// Using the register assigned to \p VirtReg, try to recolor
 /// all the live ranges that are copy-related with \p VirtReg.
 /// The recoloring is then propagated to all the live-ranges that have
@@ -2685,6 +2802,11 @@ void RAGreedy::tryHintRecoloring(const LiveInterval &VirtReg,
     // Check if recoloring the live-range will increase the cost of the
     // non-identity copies.
     if (CurrPhys != PhysReg) {
+      if (!usesCalleeSavedReg(LI, CurrPhys) &&
+          shouldAvoidCSRHint(LI, PhysReg, &Info)) {
+        ++NumAvoidedColdCSRHints;
+        continue;
+      }
       LLVM_DEBUG(dbgs() << "Checking profitability:\n");
       BlockFrequency OldCopiesCost = getBrokenHintFreq(Info, CurrPhys);
       BlockFrequency NewCopiesCost = getBrokenHintFreq(Info, PhysReg);
@@ -3101,6 +3223,82 @@ bool RAGreedy::run(MachineFunction &mf) {
   ReverseLocalAssignment = GreedyReverseLocalAssignment.getNumOccurrences()
                                ? GreedyReverseLocalAssignment
                                : TRI->reverseLocalAssignment();
+
+  PreExistingSave = nullptr;
+  const MachineFrameInfo &MFI = MF->getFrameInfo();
+  EntryCanShrinkWrap =
+      CSRCost.getFrequency() && MF->size() > 1 &&
+      !MF->getFunction().hasOptSize() && !MF->hasEHFunclets() &&
+      !MFI.hasStackMap() && !MFI.hasPatchPoint() &&
+      ShrinkWrapPass::isShrinkWrapEnabled(*MF);
+  if (EntryCanShrinkWrap) {
+    const unsigned FrameSetupOpcode = TII->getCallFrameSetupOpcode();
+    const unsigned FrameDestroyOpcode = TII->getCallFrameDestroyOpcode();
+    const TargetLowering *TLI = MF->getSubtarget().getTargetLowering();
+    const Register SP =
+        TLI ? TLI->getStackPointerRegisterToSaveRestore() : Register();
+    const MCPhysReg *CSRegs = MRI->getCalleeSavedRegs();
+    auto BlockRequiresPrologue = [&](const MachineBasicBlock &MBB) {
+      if (MBB.isEHPad() || MBB.isInlineAsmBrIndirectTarget())
+        return true;
+      for (const MachineInstr &MI : MBB) {
+        if (MI.isMetaInstruction())
+          continue;
+        if ((MI.isCall() && !MI.isReturn()) || MI.isInlineAsm() ||
+            MI.getOpcode() == FrameSetupOpcode ||
+            MI.getOpcode() == FrameDestroyOpcode)
+          return true;
+        for (const MachineOperand &MO : MI.operands()) {
+          if (MO.isFI())
+            return true;
+          if (MO.isReg()) {
+            if (!MO.isDef() && !MO.readsReg())
+              continue;
+            Register Reg = MO.getReg();
+            if (Reg.isPhysical() &&
+                ((!MI.isCall() && SP && TRI->regsOverlap(Reg, SP)) ||
+                 RegClassInfo->getLastCalleeSavedAlias(Reg) ||
+                 (!MI.isReturn() &&
+                  TRI->isNonallocatableRegisterCalleeSave(Reg)) ||
+                 TRI->isVirtualFrameRegister(Reg)))
+              return true;
+          } else if (MO.isRegMask() && CSRegs) {
+            for (const MCPhysReg *CSR = CSRegs; *CSR; ++CSR)
+              if (MO.clobbersPhysReg(*CSR))
+                return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const MachineBasicBlock *Entry = &MF->front();
+    MachineBasicBlock *Save = nullptr;
+    for (MachineBasicBlock &MBB : *MF) {
+      if (MBB.isEHFuncletEntry()) {
+        EntryCanShrinkWrap = false;
+        break;
+      }
+      if (!DomTree->isReachableFromEntry(&MBB))
+        continue;
+      if (!BlockRequiresPrologue(MBB))
+        continue;
+      Save = Save ? DomTree->findNearestCommonDominator(Save, &MBB) : &MBB;
+      if (Save == Entry) {
+        EntryCanShrinkWrap = false;
+        break;
+      }
+    }
+    while (EntryCanShrinkWrap && Save && Loops->getLoopFor(Save)) {
+      MachineDomTreeNode *IDom = DomTree->getNode(Save)->getIDom();
+      Save = IDom ? IDom->getBlock() : nullptr;
+      if (!Save || Save == Entry) {
+        EntryCanShrinkWrap = false;
+        break;
+      }
+    }
+    PreExistingSave = EntryCanShrinkWrap ? Save : Entry;
+  }
 
   ExtraInfo.emplace();
 

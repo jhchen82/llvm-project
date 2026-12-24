@@ -1,0 +1,263 @@
+# RUN: llc -mtriple=x86_64-unknown-linux-gnu -run-pass=greedy,virt-reg-rewriter -verify-machineinstrs -o - %s | FileCheck %s
+# RUN: llc -mtriple=x86_64-unknown-linux-gnu -run-pass=greedy,virt-reg-rewriter -enable-shrink-wrap=false -verify-machineinstrs -o - %s | FileCheck %s --check-prefix=NOSW
+
+--- |
+  declare void @cold_callee()
+  declare void @fast_callee(i64)
+
+  define i64 @avoid_cold_csr_hint(ptr %p, i64 %k) nounwind { ret i64 0 }
+  define i64 @keep_csr_hint_both_paths_call(ptr %p, i64 %k) nounwind { ret i64 0 }
+  define i64 @optsize_keeps_csr_hint(ptr %p, i64 %k) nounwind optsize { ret i64 0 }
+  define i64 @asan_keeps_csr_hint(ptr %p, i64 %k) nounwind sanitize_address { ret i64 0 }
+  define i64 @fallback_to_deferred_csr_hint(ptr %p, i64 %k) nounwind { ret i64 0 }
+...
+---
+# %3 is global across %bb.2 -> %bb.3 (higher allocation priority than %2), so
+# %3 is allocated to $rbx first and propagates $rbx as %2's copy hint. Because
+# %bb.0 is clean and %bb.2 is cold (< CSRCost), RAGreedy avoids $rbx for %2 so
+# %bb.0 stays CSR-free for ShrinkWrap (unless -enable-shrink-wrap=false).
+# CHECK-LABEL: name: avoid_cold_csr_hint
+# CHECK: bb.0:
+# CHECK-NOT: $rbx
+# CHECK-NOT: $rbp
+# CHECK-NOT: $r12
+# CHECK-NOT: $r13
+# CHECK-NOT: $r14
+# CHECK-NOT: $r15
+# CHECK: bb.2:
+# CHECK: renamable $rbx = COPY
+#
+# NOSW-LABEL: name: avoid_cold_csr_hint
+# NOSW: bb.0:
+# NOSW: renamable $rbx = LEA64r
+# NOSW: bb.2:
+# NOSW-NOT: COPY
+# NOSW: CALL64pcrel32 @cold_callee
+name: avoid_cold_csr_hint
+tracksRegLiveness: true
+frameInfo:
+  adjustsStack: true
+  hasCalls: true
+body: |
+  bb.0:
+    successors: %bb.1(0x7ffffc00), %bb.2(0x00000400)
+    liveins: $rdi, $rsi
+    %0:gr64 = COPY $rdi
+    %1:gr64_nosp = COPY $rsi
+    %2:gr64 = LEA64r %0, 8, %1, 0, $noreg
+    TEST64rr %1, %1, implicit-def $eflags
+    JCC_1 %bb.2, 4, implicit killed $eflags
+    JMP_1 %bb.1
+
+  bb.1:
+    $rax = MOV64rm %2, 1, $noreg, 0, $noreg
+    RET64 implicit $rax
+
+  bb.2:
+    successors: %bb.3(0x80000000)
+    %3:gr64 = COPY %2
+    ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    CALL64pcrel32 @cold_callee, csr_64, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    JMP_1 %bb.3
+
+  bb.3:
+    ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    CALL64pcrel32 @cold_callee, csr_64, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    CALL64pcrel32 @cold_callee, csr_64, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    $rax = MOV64rm %3, 1, $noreg, 8, $noreg
+    RET64 implicit $rax
+...
+---
+# Negative test: both successors of %bb.0 make non-tail calls, so
+# PreExistingSave == %bb.0 and shrink-wrapping is impossible. %2 does not cross
+# @fast_callee, so it would pick a caller-saved reg if EntryCanShrinkWrap were
+# mistakenly true; instead RAGreedy must coalesce %2 into $rbx.
+# CHECK-LABEL: name: keep_csr_hint_both_paths_call
+# CHECK: bb.0:
+# CHECK: renamable $rbx = LEA64r
+# CHECK: bb.2:
+# CHECK-NOT: COPY
+# CHECK: CALL64pcrel32 @cold_callee
+name: keep_csr_hint_both_paths_call
+tracksRegLiveness: true
+frameInfo:
+  adjustsStack: true
+  hasCalls: true
+body: |
+  bb.0:
+    successors: %bb.1(0x7ffffc00), %bb.2(0x00000400)
+    liveins: $rdi, $rsi
+    %0:gr64 = COPY $rdi
+    %1:gr64_nosp = COPY $rsi
+    %2:gr64 = LEA64r %0, 8, %1, 0, $noreg
+    TEST64rr %1, %1, implicit-def $eflags
+    JCC_1 %bb.2, 4, implicit killed $eflags
+    JMP_1 %bb.1
+
+  bb.1:
+    $rdi = MOV64rm %2, 1, $noreg, 0, $noreg
+    ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    CALL64pcrel32 @fast_callee, csr_64, implicit $rsp, implicit $ssp, implicit $rdi, implicit-def $rsp, implicit-def $ssp, implicit-def $rax
+    ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    RET64 implicit $rax
+
+  bb.2:
+    successors: %bb.3(0x80000000)
+    %3:gr64 = COPY %2
+    ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    CALL64pcrel32 @cold_callee, csr_64, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    JMP_1 %bb.3
+
+  bb.3:
+    ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    CALL64pcrel32 @cold_callee, csr_64, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    CALL64pcrel32 @cold_callee, csr_64, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    $rax = MOV64rm %3, 1, $noreg, 8, $noreg
+    RET64 implicit $rax
+...
+---
+# Negative test: optsize disables EntryCanShrinkWrap, so the CSR hint is kept.
+# CHECK-LABEL: name: optsize_keeps_csr_hint
+# CHECK: bb.0:
+# CHECK: renamable $rbx = LEA64r
+# CHECK: bb.2:
+# CHECK-NOT: COPY
+# CHECK: CALL64pcrel32 @cold_callee
+name: optsize_keeps_csr_hint
+tracksRegLiveness: true
+frameInfo:
+  adjustsStack: true
+  hasCalls: true
+body: |
+  bb.0:
+    successors: %bb.1(0x7ffffc00), %bb.2(0x00000400)
+    liveins: $rdi, $rsi
+    %0:gr64 = COPY $rdi
+    %1:gr64_nosp = COPY $rsi
+    %2:gr64 = LEA64r %0, 8, %1, 0, $noreg
+    TEST64rr %1, %1, implicit-def $eflags
+    JCC_1 %bb.2, 4, implicit killed $eflags
+    JMP_1 %bb.1
+
+  bb.1:
+    $rax = MOV64rm %2, 1, $noreg, 0, $noreg
+    RET64 implicit $rax
+
+  bb.2:
+    successors: %bb.3(0x80000000)
+    %3:gr64 = COPY %2
+    ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    CALL64pcrel32 @cold_callee, csr_64, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    JMP_1 %bb.3
+
+  bb.3:
+    ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    CALL64pcrel32 @cold_callee, csr_64, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    CALL64pcrel32 @cold_callee, csr_64, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    $rax = MOV64rm %3, 1, $noreg, 8, $noreg
+    RET64 implicit $rax
+...
+---
+# Negative test: sanitize_address disables ShrinkWrap, so the CSR hint is kept.
+# CHECK-LABEL: name: asan_keeps_csr_hint
+# CHECK: bb.0:
+# CHECK: renamable $rbx = LEA64r
+# CHECK: bb.2:
+# CHECK-NOT: COPY
+# CHECK: CALL64pcrel32 @cold_callee
+name: asan_keeps_csr_hint
+tracksRegLiveness: true
+frameInfo:
+  adjustsStack: true
+  hasCalls: true
+body: |
+  bb.0:
+    successors: %bb.1(0x7ffffc00), %bb.2(0x00000400)
+    liveins: $rdi, $rsi
+    %0:gr64 = COPY $rdi
+    %1:gr64_nosp = COPY $rsi
+    %2:gr64 = LEA64r %0, 8, %1, 0, $noreg
+    TEST64rr %1, %1, implicit-def $eflags
+    JCC_1 %bb.2, 4, implicit killed $eflags
+    JMP_1 %bb.1
+
+  bb.1:
+    $rax = MOV64rm %2, 1, $noreg, 0, $noreg
+    RET64 implicit $rax
+
+  bb.2:
+    successors: %bb.3(0x80000000)
+    %3:gr64 = COPY %2
+    ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    CALL64pcrel32 @cold_callee, csr_64, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    JMP_1 %bb.3
+
+  bb.3:
+    ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    CALL64pcrel32 @cold_callee, csr_64, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    CALL64pcrel32 @cold_callee, csr_64, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    $rax = MOV64rm %3, 1, $noreg, 8, $noreg
+    RET64 implicit $rax
+...
+---
+# Fallback test: all caller-saved GPRs are occupied across %2 in %bb.0, so
+# tryAssign must fall back to the deferred CSR hint ($rbx) rather than burning
+# a second unhinted CSR and leaving an extra copy in %bb.2.
+# CHECK-LABEL: name: fallback_to_deferred_csr_hint
+# CHECK: bb.0:
+# CHECK: renamable $rbx = LEA64r
+# CHECK: bb.2:
+# CHECK-NOT: COPY
+# CHECK: CALL64pcrel32 @cold_callee
+name: fallback_to_deferred_csr_hint
+tracksRegLiveness: true
+frameInfo:
+  adjustsStack: true
+  hasCalls: true
+body: |
+  bb.0:
+    successors: %bb.1(0x7ffffc00), %bb.2(0x00000400)
+    liveins: $rdi, $rsi, $rdx, $rcx, $r8, $r9, $rax, $r10, $r11
+    %2:gr64 = LEA64r $rdi, 8, $rsi, 0, $noreg
+    TEST64rr $rsi, $rsi, implicit-def $eflags
+    JCC_1 %bb.2, 4, implicit killed $eflags, implicit $rdi, implicit $rsi, implicit $rdx, implicit $rcx, implicit $r8, implicit $r9, implicit $rax, implicit $r10, implicit $r11
+    JMP_1 %bb.1
+
+  bb.1:
+    $rax = MOV64rm %2, 1, $noreg, 0, $noreg
+    RET64 implicit $rax
+
+  bb.2:
+    successors: %bb.3(0x80000000)
+    %3:gr64 = COPY %2
+    ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    CALL64pcrel32 @cold_callee, csr_64, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    JMP_1 %bb.3
+
+  bb.3:
+    ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    CALL64pcrel32 @cold_callee, csr_64, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    ADJCALLSTACKDOWN64 0, 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    CALL64pcrel32 @cold_callee, csr_64, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp, implicit-def dead $rax
+    ADJCALLSTACKUP64 0, 0, implicit-def dead $rsp, implicit-def dead $eflags, implicit-def dead $ssp, implicit $rsp, implicit $ssp
+    $rax = MOV64rm %3, 1, $noreg, 8, $noreg
+    RET64 implicit $rax
+...

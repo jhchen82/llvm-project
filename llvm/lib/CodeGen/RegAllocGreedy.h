@@ -283,6 +283,19 @@ private:
 
   bool ReverseLocalAssignment = false;
 
+  /// Nearest common dominator (lifted out of loops) of blocks that already
+  /// require the prologue before register allocation (non-tail calls, frame
+  /// setup/destroy, FI operands, inline asm, EH pads, CSR-clobbering regmasks,
+  /// physical CSRs). Null when EntryCanShrinkWrap is initially false or when no
+  /// such block exists; set to the entry block when the pre-RA dominator
+  /// approximation shows shrink-wrapping cannot leave entry.
+  const MachineBasicBlock *PreExistingSave = nullptr;
+
+  /// True when the pre-RA dominator approximation (without post-dominator
+  /// restore analysis) indicates shrink-wrapping can keep the entry block free
+  /// of callee-saved register saves.
+  bool EntryCanShrinkWrap = false;
+
 public:
   RAGreedy(RequiredAnalyses &Analyses, const RegAllocFilterFunc F = nullptr);
 
@@ -399,6 +412,11 @@ private:
 
   BlockFrequency getBrokenHintFreq(const HintsInfo &, MCRegister);
   void collectHintInfo(Register, HintsInfo &);
+  bool usesCalleeSavedReg(const LiveInterval &VirtReg,
+                          MCRegister PhysReg) const;
+  bool isBlockCleanOfCSRs(const MachineBasicBlock &MBB);
+  bool shouldAvoidCSRHint(const LiveInterval &VirtReg, MCRegister PhysReg,
+                          const HintsInfo *PrecomputedInfo = nullptr);
 
   /// Greedy RA statistic to remark.
   struct RAGreedyStats {

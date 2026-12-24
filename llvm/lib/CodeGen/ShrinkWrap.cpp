@@ -1031,6 +1031,10 @@ PreservedAnalyses ShrinkWrapPass::run(MachineFunction &MF,
   return PreservedAnalyses::all();
 }
 
+bool ShrinkWrapPass::isShrinkWrapEnabled(const MachineFunction &MF) {
+  return ShrinkWrapImpl::isShrinkWrapEnabled(MF);
+}
+
 bool ShrinkWrapImpl::isShrinkWrapEnabled(const MachineFunction &MF) {
   const TargetFrameLowering *TFI = MF.getSubtarget().getFrameLowering();
 

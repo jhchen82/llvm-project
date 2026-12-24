@@ -19,6 +19,8 @@ public:
   LLVM_ABI PreservedAnalyses run(MachineFunction &MF,
                                  MachineFunctionAnalysisManager &MFAM);
 
+  LLVM_ABI static bool isShrinkWrapEnabled(const MachineFunction &MF);
+
   MachineFunctionProperties getRequiredProperties() const {
     return MachineFunctionProperties().setNoVRegs();
   }
