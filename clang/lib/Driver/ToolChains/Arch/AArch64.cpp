@@ -534,11 +534,9 @@ void aarch64::getAArch64TargetFeatures(const Driver &D,
   } else if (Extensions.BaseArch &&
              Extensions.BaseArch->Version.getMajor() == 8 &&
              Extensions.BaseArch->Version.getMinor() == 0) {
-    if (Triple.isAndroid() || Triple.isOHOSFamily()) {
-      // Enabled A53 errata (835769) workaround by default on android, providing
-      // that the architecture allows running on a cortex-a53.
-      Features.push_back("+fix-cortex-a53-835769");
-    } else if (Triple.isOSFuchsia()) {
+    if (Triple.isAndroid() || Triple.isOHOSFamily() || Triple.isOSFuchsia()) {
+      // Enable A53 errata (835769) workaround by default when targeting a
+      // generic or Cortex-A53 Armv8.0 CPU.
       std::string CPU = getCPUName(D, Args, Triple);
       if (CPU.empty() || CPU == "generic" || CPU == "cortex-a53")
         Features.push_back("+fix-cortex-a53-835769");
