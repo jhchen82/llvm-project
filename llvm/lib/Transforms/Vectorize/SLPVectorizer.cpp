@@ -677,10 +677,18 @@ public:
   /// \returns number of elements in vector if isomorphism exists, 0 otherwise.
   unsigned canMapToVector(Type *T) const;
 
+  /// \returns the store instructions that directly consume the vectorized
+  /// insertvalue result if every external user of the insertvalue chain is a
+  /// single simple store of the aggregate, or an empty vector otherwise.
+  SmallVector<StoreInst *, 1>
+  getVectorStoreInsertValueStores(const TreeEntry *E) const;
+
   /// \returns true if the vectorized insertvalue result can be stored directly
   /// as a vector, i.e. every insertvalue with an external user is consumed by a
   /// single store only.
-  bool canVectorStoreInsertValue(const TreeEntry *E) const;
+  bool canVectorStoreInsertValue(const TreeEntry *E) const {
+    return !getVectorStoreInsertValueStores(E).empty();
+  }
 
   /// \returns the source vector type for an InsertElement/InsertValue
   /// buildvector node \p E: the inserted vector type for insertelement, or a
@@ -14122,16 +14130,25 @@ unsigned BoUpSLP::canMapToVector(Type *T) const {
   return N;
 }
 
-bool BoUpSLP::canVectorStoreInsertValue(const TreeEntry *E) const {
+SmallVector<StoreInst *, 1>
+BoUpSLP::getVectorStoreInsertValueStores(const TreeEntry *E) const {
+  SmallVector<StoreInst *, 1> Stores;
   if (E->getOpcode() != Instruction::InsertValue ||
       E->State != TreeEntry::Vectorize)
-    return false;
+    return Stores;
 
-  bool HasStore = false;
+  Type *AggTy = E->getMainOp()->getType();
+  if (!isa<StructType, ArrayType>(AggTy))
+    return Stores;
+
+  FixedVectorType *SrcVecTy = getInsertBuildVectorSrcTy(E);
+  if (DL->getTypeStoreSize(SrcVecTy) != DL->getTypeStoreSize(AggTy))
+    return Stores;
+
   for (Value *V : E->Scalars) {
     auto *IV = dyn_cast<InsertValueInst>(V);
     if (!IV || isDeleted(IV))
-      return false;
+      return {};
 
     bool HasExternalUser = false;
     for (Instruction *U : IV->users()) {
@@ -14144,14 +14161,14 @@ bool BoUpSLP::canVectorStoreInsertValue(const TreeEntry *E) const {
       // directly. Volatile/atomic stores must keep their original aggregate
       // type and access semantics, so fall back to the store + load roundtrip.
       auto *SI = dyn_cast<StoreInst>(U);
-      if (!SI || !SI->isSimple())
-        return false;
-      HasStore = true;
+      if (!SI || !SI->isSimple() || SI->getValueOperand() != IV)
+        return {};
+      Stores.push_back(SI);
     }
     if (HasExternalUser && !IV->hasOneUse())
-      return false;
+      return {};
   }
-  return HasStore;
+  return Stores;
 }
 
 FixedVectorType *BoUpSLP::getInsertBuildVectorSrcTy(const TreeEntry *E) const {
@@ -18478,10 +18495,12 @@ BoUpSLP::getEntryCost(const TreeEntry *E, ArrayRef<Value *> VectorizedVals,
     SmallBitVector InMask =
         isUndefVector(FirstInsert->getOperand(0),
                       buildUseMask(NumElts, InsertMask, UseMask::UndefsAsMask));
-    Cost -= getScalarizationOverhead(
-        *TTI, Opts.slp_revec, ScalarTy, SrcVecTy, DemandedElts,
-        /*Insert=*/true, /*Extract=*/false, CostKind, InMask.all(), AdjustedVL,
-        TTI::getVectorInstrContextHint(AdjustedVL, DemandedElts));
+    if (ShuffleOrOp == Instruction::InsertElement) {
+      Cost -= getScalarizationOverhead(
+          *TTI, Opts.slp_revec, ScalarTy, SrcVecTy, DemandedElts,
+          /*Insert=*/true, /*Extract=*/false, CostKind, InMask.all(),
+          AdjustedVL, TTI::getVectorInstrContextHint(AdjustedVL, DemandedElts));
+    }
     if (!InMask.all() && NumScalars != NumElts && !IsWholeSubvector) {
       if (InsertVecSz != VecSz) {
         auto *ActualVecTy = cast<VectorType>(getWidenedType(ScalarTy, VecSz));
@@ -18501,19 +18520,57 @@ BoUpSLP::getEntryCost(const TreeEntry *E, ArrayRef<Value *> VectorizedVals,
                                CostKind, Mask);
       }
     }
-    if (ShuffleOrOp == Instruction::InsertValue &&
-        !canVectorStoreInsertValue(E)) {
-      // Match the stack slot alignment used during codegen (see the store +
-      // load roundtrip in vectorizeTree()): the slot holds both the source
-      // vector and the original aggregate.
-      Align VecAlign = std::max(DL->getPrefTypeAlign(SrcVecTy),
-                                DL->getPrefTypeAlign(VL0->getType()));
-      // The stack slot roundtrip is synthesized by codegen; there is no IR
-      // value or pointer to take operand info from.
-      Cost += TTI->getMemoryOpCost(Instruction::Store, SrcVecTy, VecAlign,
-                                   /*AddressSpace=*/0, CostKind) +
-              TTI->getMemoryOpCost(Instruction::Load, VL0->getType(), VecAlign,
-                                   /*AddressSpace=*/0, CostKind);
+    if (ShuffleOrOp == Instruction::InsertValue) {
+      SmallVector<StoreInst *, 1> Stores = getVectorStoreInsertValueStores(E);
+      if (Stores.empty()) {
+        // Match the stack slot alignment and address space used during codegen
+        // (see the store + load roundtrip in vectorizeTree()): the slot holds
+        // both the source vector and the original aggregate.
+        Align VecAlign = std::max(DL->getPrefTypeAlign(SrcVecTy),
+                                  DL->getPrefTypeAlign(VL0->getType()));
+        unsigned AllocaAS = DL->getAllocaAddrSpace();
+        // The stack slot roundtrip is synthesized by codegen; there is no IR
+        // value or pointer to take operand info from.
+        Cost += TTI->getMemoryOpCost(Instruction::Store, SrcVecTy, VecAlign,
+                                     AllocaAS, CostKind) +
+                TTI->getMemoryOpCost(Instruction::Load, VL0->getType(),
+                                     VecAlign, AllocaAS, CostKind);
+      } else {
+        // Direct vector store replaces the aggregate store(s). Match
+        // Instruction::Store costing by passing operand info and per-field
+        // alignments from StructLayout or ArrayType element stride.
+        Type *AggTy = VL0->getType();
+        const StructLayout *SL =
+            isa<StructType>(AggTy)
+                ? DL->getStructLayout(cast<StructType>(AggTy))
+                : nullptr;
+        uint64_t ElemAllocSize =
+            SL ? 0
+               : DL->getTypeAllocSize(cast<ArrayType>(AggTy)->getElementType());
+        TTI::OperandValueInfo VecOpInfo = TTI::getOperandInfo(E->getOperand(1));
+        for (StoreInst *SI : Stores) {
+          BasicBlock *StoreBB = SI->getParent();
+          if (!DT->isReachableFromEntry(StoreBB) || StoreBB->isEHPad() ||
+              isa<UnreachableInst>(StoreBB->getTerminator()))
+            continue;
+          unsigned AS = SI->getPointerAddressSpace();
+          Cost += TTI->getMemoryOpCost(Instruction::Store, SrcVecTy,
+                                       SI->getAlign(), AS, CostKind, VecOpInfo,
+                                       SI);
+          for (Value *V : E->Scalars) {
+            auto *IV = cast<InsertValueInst>(V);
+            unsigned FieldIdx = IV->getIndices().front();
+            uint64_t Offset = SL ? SL->getElementOffset(FieldIdx)
+                                 : FieldIdx * ElemAllocSize;
+            TTI::OperandValueInfo ScalarOpInfo =
+                TTI::getOperandInfo(IV->getInsertedValueOperand());
+            Cost -= TTI->getMemoryOpCost(
+                Instruction::Store, ScalarTy,
+                commonAlignment(SI->getAlign(), Offset), AS, CostKind,
+                ScalarOpInfo, SI);
+          }
+        }
+      }
     }
     return Cost + SpillsReloads;
   }
