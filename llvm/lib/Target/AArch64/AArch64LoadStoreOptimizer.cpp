@@ -421,11 +421,12 @@ static unsigned isMatchingStore(MachineInstr &LoadInst,
     return StOpc == AArch64::STURHHi || StOpc == AArch64::STURWi ||
            StOpc == AArch64::STURXi;
   case AArch64::LDRWui:
-    return StOpc == AArch64::STRWui || StOpc == AArch64::STRXui;
+    return StOpc == AArch64::STRWui || StOpc == AArch64::STRXui ||
+           StOpc == AArch64::STPWi;
   case AArch64::LDURWi:
     return StOpc == AArch64::STURWi || StOpc == AArch64::STURXi;
   case AArch64::LDRXui:
-    return StOpc == AArch64::STRXui;
+    return StOpc == AArch64::STRXui || StOpc == AArch64::STPXi;
   case AArch64::LDURXi:
     return StOpc == AArch64::STURXi;
   }
@@ -698,6 +699,16 @@ static MachineOperand &getLdStRegOp(MachineInstr &MI,
   return MI.getOperand(Idx);
 }
 
+static unsigned getMatchingStoreRegIdx(const MachineInstr &LoadInst,
+                                       const MachineInstr &StoreInst) {
+  if (!AArch64InstrInfo::isPairedLdSt(StoreInst))
+    return 0;
+  return AArch64InstrInfo::getLdStOffsetOp(LoadInst).getImm() !=
+                 AArch64InstrInfo::getLdStOffsetOp(StoreInst).getImm()
+             ? 1
+             : 0;
+}
+
 static bool isLdOffsetInRangeOfSt(MachineInstr &LoadInst,
                                   MachineInstr &StoreInst,
                                   const AArch64InstrInfo *TII) {
@@ -712,6 +723,10 @@ static bool isLdOffsetInRangeOfSt(MachineInstr &LoadInst,
       TII->hasUnscaledLdStOffset(LoadInst)
           ? AArch64InstrInfo::getLdStOffsetOp(LoadInst).getImm()
           : AArch64InstrInfo::getLdStOffsetOp(LoadInst).getImm() * LoadSize;
+  if (AArch64InstrInfo::isPairedLdSt(StoreInst))
+    return LoadSize == StoreSize &&
+           (UnscaledLdOffset == UnscaledStOffset ||
+            UnscaledLdOffset == UnscaledStOffset + StoreSize);
   return (UnscaledStOffset <= UnscaledLdOffset) &&
          (UnscaledLdOffset + LoadSize <= (UnscaledStOffset + StoreSize));
 }
@@ -1433,8 +1448,9 @@ AArch64LoadStoreOpt::promoteLoadFromStore(MachineBasicBlock::iterator LoadI,
   int LoadSize = TII->getMemScale(*LoadI);
   int StoreSize = TII->getMemScale(*StoreI);
   Register LdRt = getLdStRegOp(*LoadI).getReg();
-  const MachineOperand &StMO = getLdStRegOp(*StoreI);
-  Register StRt = getLdStRegOp(*StoreI).getReg();
+  unsigned PairIdx = getMatchingStoreRegIdx(*LoadI, *StoreI);
+  const MachineOperand &StMO = getLdStRegOp(*StoreI, PairIdx);
+  Register StRt = StMO.getReg();
   bool IsStoreXReg = TRI->getRegClass(AArch64::GPR64RegClassID)->contains(StRt);
 
   assert((IsStoreXReg ||
@@ -1628,7 +1644,8 @@ bool AArch64LoadStoreOpt::findMatchingStore(
         BaseReg == AArch64InstrInfo::getLdStBaseOp(MI).getReg() &&
         AArch64InstrInfo::getLdStOffsetOp(MI).isImm() &&
         isLdOffsetInRangeOfSt(LoadMI, MI, TII) &&
-        ModifiedRegUnits.available(getLdStRegOp(MI).getReg())) {
+        ModifiedRegUnits.available(
+            getLdStRegOp(MI, getMatchingStoreRegIdx(LoadMI, MI)).getReg())) {
       StoreI = MBBI;
       return true;
     }
