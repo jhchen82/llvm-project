@@ -446,6 +446,52 @@ bool AArch64RedundantCopyEliminationImpl::optimizeBlock(
     if (RemovedMI)
       continue;
 
+    // Replace known-zero register operands in store value positions with
+    // WZR/XZR to shorten the register's live range and expose narrow zero-store
+    // merging in AArch64LoadStoreOptimizer.
+    auto ReplaceZeroStoreOp = [&](unsigned OpIdx) {
+      MachineOperand &MO = MI->getOperand(OpIdx);
+      if (!MO.isReg() || !MO.isUse() || MO.isUndef())
+        return;
+      Register ValReg = MO.getReg();
+      if (ValReg == AArch64::WZR || ValReg == AArch64::XZR ||
+          MRI->isReserved(ValReg))
+        return;
+      for (RegImm &KnownReg : KnownRegs) {
+        if (KnownReg.Imm != 0)
+          continue;
+        if (KnownReg.Reg != ValReg &&
+            !TRI->isSuperRegister(ValReg, KnownReg.Reg))
+          continue;
+        Register ZeroReg =
+            AArch64::GPR64RegClass.contains(ValReg) ? AArch64::XZR
+                                                    : AArch64::WZR;
+        MO.setReg(ZeroReg);
+        MO.setIsKill(false);
+        Changed = true;
+        break;
+      }
+    };
+    switch (MI->getOpcode()) {
+    default:
+      break;
+    case AArch64::STRWui:
+    case AArch64::STRXui:
+    case AArch64::STURWi:
+    case AArch64::STURXi:
+    case AArch64::STRBBui:
+    case AArch64::STRHHui:
+    case AArch64::STURBBi:
+    case AArch64::STURHHi:
+      ReplaceZeroStoreOp(0);
+      break;
+    case AArch64::STPWi:
+    case AArch64::STPXi:
+      ReplaceZeroStoreOp(0);
+      ReplaceZeroStoreOp(1);
+      break;
+    }
+
     // Remove any regs the MI clobbers from the KnownConstRegs set.
     for (unsigned RI = 0; RI < KnownRegs.size();)
       if (MI->modifiesRegister(KnownRegs[RI].Reg, TRI)) {
@@ -465,22 +511,24 @@ bool AArch64RedundantCopyEliminationImpl::optimizeBlock(
   if (!Changed)
     return false;
 
-  // Add newly used regs to the block's live-in list if they aren't there
-  // already.
-  for (MCPhysReg KnownReg : UsedKnownRegs)
-    if (!MBB->isLiveIn(KnownReg))
-      MBB->addLiveIn(KnownReg);
+  if (!UsedKnownRegs.empty()) {
+    // Add newly used regs to the block's live-in list if they aren't there
+    // already.
+    for (MCPhysReg KnownReg : UsedKnownRegs)
+      if (!MBB->isLiveIn(KnownReg))
+        MBB->addLiveIn(KnownReg);
 
-  // Clear kills in the range where changes were made.  This is conservative,
-  // but should be okay since kill markers are being phased out.
-  LLVM_DEBUG(dbgs() << "Clearing kill flags.\n\tFirstUse: " << *FirstUse
-                    << "\tLastChange: ";
-             if (LastChange == MBB->end()) dbgs() << "<end>\n";
-             else dbgs() << *LastChange);
-  for (MachineInstr &MMI : make_range(FirstUse, PredMBB->end()))
-    MMI.clearKillInfo();
-  for (MachineInstr &MMI : make_range(MBB->begin(), LastChange))
-    MMI.clearKillInfo();
+    // Clear kills in the range where changes were made.  This is conservative,
+    // but should be okay since kill markers are being phased out.
+    LLVM_DEBUG(dbgs() << "Clearing kill flags.\n\tFirstUse: " << *FirstUse
+                      << "\tLastChange: ";
+               if (LastChange == MBB->end()) dbgs() << "<end>\n";
+               else dbgs() << *LastChange);
+    for (MachineInstr &MMI : make_range(FirstUse, PredMBB->end()))
+      MMI.clearKillInfo();
+    for (MachineInstr &MMI : make_range(MBB->begin(), LastChange))
+      MMI.clearKillInfo();
+  }
 
   return true;
 }
