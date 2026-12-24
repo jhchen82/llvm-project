@@ -2172,7 +2172,9 @@ bool AArch64InstrInfo::optimizeCompareInstr(
     return false;
 
   // CmpInstr is a Compare instruction if destination register is not used.
-  if (!MRI->use_nodbg_empty(CmpInstr.getOperand(0).getReg()))
+  Register DstReg = CmpInstr.getOperand(0).getReg();
+  if (DstReg != AArch64::WZR && DstReg != AArch64::XZR &&
+      !MRI->use_nodbg_empty(DstReg))
     return false;
 
   if (CmpValue == 0 && substituteCmpToZero(CmpInstr, SrcReg, *MRI))
@@ -2324,12 +2326,46 @@ int AArch64InstrInfo::findCondCodeUseOperandIdxForBranchOrSelect(
   }
 }
 
+/// \returns The condition code operand index for \p Instr if it is a branch,
+/// select (including FP16 select), or conditional comparison, and -1 otherwise.
+int AArch64InstrInfo::findCondCodeUseOperandIdx(const MachineInstr &Instr) {
+  if (int Idx = findCondCodeUseOperandIdxForBranchOrSelect(Instr); Idx >= 0)
+    return Idx;
+
+  switch (Instr.getOpcode()) {
+  default:
+    return -1;
+
+  case AArch64::FCSELHrrr: {
+    int Idx = Instr.findRegisterUseOperandIdx(AArch64::NZCV, /*TRI=*/nullptr);
+    assert(Idx >= 1);
+    return Idx - 1;
+  }
+
+  case AArch64::CCMPWi:
+  case AArch64::CCMPXi:
+  case AArch64::CCMPWr:
+  case AArch64::CCMPXr:
+  case AArch64::CCMNWi:
+  case AArch64::CCMNXi:
+  case AArch64::CCMNWr:
+  case AArch64::CCMNXr:
+  case AArch64::FCCMPHrr:
+  case AArch64::FCCMPSrr:
+  case AArch64::FCCMPDrr:
+  case AArch64::FCCMPEHrr:
+  case AArch64::FCCMPESrr:
+  case AArch64::FCCMPEDrr:
+    assert(Instr.getNumExplicitOperands() > 3 && Instr.getOperand(3).isImm());
+    return 3;
+  }
+}
+
 /// Find a condition code used by the instruction.
 /// Returns AArch64CC::Invalid if either the instruction does not use condition
 /// codes or we don't optimize CmpInstr in the presence of such instructions.
 static AArch64CC::CondCode findCondCodeUsedByInstr(const MachineInstr &Instr) {
-  int CCIdx =
-      AArch64InstrInfo::findCondCodeUseOperandIdxForBranchOrSelect(Instr);
+  int CCIdx = AArch64InstrInfo::findCondCodeUseOperandIdx(Instr);
   return CCIdx >= 0 ? static_cast<AArch64CC::CondCode>(
                           Instr.getOperand(CCIdx).getImm())
                     : AArch64CC::Invalid;
@@ -2379,8 +2415,9 @@ static UsedNZCV getUsedNZCV(AArch64CC::CondCode CC) {
   return UsedFlags;
 }
 
-/// \returns Conditions flags used after \p CmpInstr in its MachineBB if NZCV
-/// flags are not alive in successors of the same \p CmpInstr and \p MI parent.
+/// \returns Conditions flags used after \p CmpInstr in its MachineBB if
+/// \p CmpInstr's NZCV flags do not escape to successors (either NZCV is not
+/// live-in to successors, or NZCV is overwritten before the first terminator).
 /// \returns std::nullopt otherwise.
 ///
 /// Collect instructions using that flags in \p CCUseInstrs if provided.
@@ -2392,12 +2429,13 @@ llvm::examineCFlagsUse(MachineInstr &MI, MachineInstr &CmpInstr,
   if (MI.getParent() != CmpParent)
     return std::nullopt;
 
-  if (areCFlagsAliveInSuccessors(CmpParent))
-    return std::nullopt;
-
   UsedNZCV NZCVUsedAfterCmp;
+  bool NZCVClobbered = false;
+  bool SeenTerminator = false;
   for (MachineInstr &Instr : instructionsWithoutDebug(
            std::next(CmpInstr.getIterator()), CmpParent->instr_end())) {
+    if (Instr.isTerminator())
+      SeenTerminator = true;
     if (Instr.readsRegister(AArch64::NZCV, &TRI)) {
       AArch64CC::CondCode CC = findCondCodeUsedByInstr(Instr);
       if (CC == AArch64CC::Invalid) // Unsupported conditional instruction
@@ -2406,9 +2444,13 @@ llvm::examineCFlagsUse(MachineInstr &MI, MachineInstr &CmpInstr,
       if (CCUseInstrs)
         CCUseInstrs->push_back(&Instr);
     }
-    if (Instr.modifiesRegister(AArch64::NZCV, &TRI))
+    if (Instr.modifiesRegister(AArch64::NZCV, &TRI)) {
+      NZCVClobbered = !SeenTerminator;
       break;
+    }
   }
+  if (!NZCVClobbered && areCFlagsAliveInSuccessors(CmpParent))
+    return std::nullopt;
   return NZCVUsedAfterCmp;
 }
 

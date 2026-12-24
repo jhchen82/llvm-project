@@ -606,6 +606,8 @@ public:
   static int
   findCondCodeUseOperandIdxForBranchOrSelect(const MachineInstr &Instr);
 
+  static int findCondCodeUseOperandIdx(const MachineInstr &Instr);
+
   /// Insert a `PAUTH_EPILOGUE` pseudo before the first terminator in \p MBB to
   /// authenticate the return address. Adds an implicit def of X16 when the
   /// branch protection uses PAuthLR but the subtarget lacks PAuthLR
@@ -682,8 +684,8 @@ struct UsedNZCV {
   }
 };
 
-/// \returns Conditions flags used after \p CmpInstr in its MachineBB if  NZCV
-/// flags are not alive in successors of the same \p CmpInstr and \p MI parent.
+/// \returns Condition flags used after \p CmpInstr in its MachineBB if NZCV
+/// flags do not escape to successors of the \p CmpInstr and \p MI parent.
 /// \returns std::nullopt otherwise.
 ///
 /// Collect instructions using that flags in \p CCUseInstrs if provided.
