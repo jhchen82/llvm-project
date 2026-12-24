@@ -1371,15 +1371,13 @@ define <2 x i128> @v2i128_i128(<2 x i128> %a, <2 x i128> %b, <2 x i128> %d, <2 x
 ; CHECK-SD-LABEL: v2i128_i128:
 ; CHECK-SD:       // %bb.0: // %entry
 ; CHECK-SD-NEXT:    cmp x2, x6
-; CHECK-SD-NEXT:    add x10, sp, #32
-; CHECK-SD-NEXT:    mov x11, sp
+; CHECK-SD-NEXT:    add x9, sp, #32
+; CHECK-SD-NEXT:    mov x10, sp
 ; CHECK-SD-NEXT:    sbcs xzr, x3, x7
 ; CHECK-SD-NEXT:    cset w8, lt
 ; CHECK-SD-NEXT:    cmp x0, x4
 ; CHECK-SD-NEXT:    sbcs xzr, x1, x5
-; CHECK-SD-NEXT:    cset w9, lt
-; CHECK-SD-NEXT:    cmp w9, #0
-; CHECK-SD-NEXT:    csel x9, x11, x10, ne
+; CHECK-SD-NEXT:    csel x9, x10, x9, lt
 ; CHECK-SD-NEXT:    cmp w8, #0
 ; CHECK-SD-NEXT:    add x8, sp, #48
 ; CHECK-SD-NEXT:    add x10, sp, #16

@@ -2561,14 +2561,64 @@ bool AArch64InstrInfo::substituteCmpToZero(
   return true;
 }
 
+/// Map a condition code \p UseCC consuming `cmp %vreg, #0/#1` (or `cmn %vreg,
+/// #0`), where `%vreg = csinc zr, zr, <MICC>` (0 if MICC holds, 1 if !MICC
+/// holds), to the equivalent condition code directly consuming the NZCV flags
+/// read by CSINC.
+static AArch64CC::CondCode mapCmpZeroOrOneCondCode(AArch64CC::CondCode MICC,
+                                                   AArch64CC::CondCode UseCC,
+                                                   int CmpValue, bool IsSubs) {
+  if (MICC == AArch64CC::AL || MICC == AArch64CC::NV)
+    return AArch64CC::Invalid;
+  AArch64CC::CondCode InvMICC = AArch64CC::getInvertedCondCode(MICC);
+  if (CmpValue == 0) {
+    // %vreg is in {0, 1}: for both SUBS #0 and ADDS #0, N=0, V=0, and Z is set
+    // iff %vreg == 0 (MICC). C=1 for SUBS #0 vs C=0 for ADDS #0, so unsigned
+    // LS/HI require SUBS.
+    switch (UseCC) {
+    case AArch64CC::EQ:
+    case AArch64CC::LE:
+      return MICC;
+    case AArch64CC::NE:
+    case AArch64CC::GT:
+      return InvMICC;
+    case AArch64CC::LS:
+      return IsSubs ? MICC : AArch64CC::Invalid;
+    case AArch64CC::HI:
+      return IsSubs ? InvMICC : AArch64CC::Invalid;
+    default:
+      return AArch64CC::Invalid;
+    }
+  }
+  // CmpValue == 1 (SUBS %vreg, #1):
+  //   %vreg == 0 (MICC)  -> 0 - 1 = -1 (N=1, Z=0, C=0, V=0)
+  //   %vreg == 1 (!MICC) -> 1 - 1 =  0 (N=0, Z=1, C=1, V=0)
+  assert(IsSubs && "CmpValue == 1 requires SUBS");
+  switch (UseCC) {
+  case AArch64CC::NE:
+  case AArch64CC::MI:
+  case AArch64CC::LO:
+  case AArch64CC::LT:
+    return MICC;
+  case AArch64CC::EQ:
+  case AArch64CC::PL:
+  case AArch64CC::HS:
+  case AArch64CC::GE:
+    return InvMICC;
+  default:
+    return AArch64CC::Invalid;
+  }
+}
+
 /// \returns True if \p CmpInstr can be removed.
 ///
-/// \p IsInvertCC is true if, after removing \p CmpInstr, condition
-/// codes used in \p CCUseInstrs must be inverted.
-static bool canCmpInstrBeRemoved(MachineInstr &MI, MachineInstr &CmpInstr,
-                                 int CmpValue, const TargetRegisterInfo &TRI,
-                                 SmallVectorImpl<MachineInstr *> &CCUseInstrs,
-                                 bool &IsInvertCC) {
+/// Populates \p CCUpdates with the (instruction, replacement condition code)
+/// pairs for all instructions consuming \p CmpInstr's NZCV flags.
+static bool canCmpInstrBeRemoved(
+    MachineInstr &MI, MachineInstr &CmpInstr, int CmpValue,
+    const TargetRegisterInfo &TRI,
+    SmallVectorImpl<std::pair<MachineInstr *, AArch64CC::CondCode>>
+        &CCUpdates) {
   assert((CmpValue == 0 || CmpValue == 1) &&
          "Only comparisons to 0 or 1 considered for removal!");
 
@@ -2586,49 +2636,45 @@ static bool canCmpInstrBeRemoved(MachineInstr &MI, MachineInstr &CmpInstr,
     return false;
   }
   AArch64CC::CondCode MICC = findCondCodeUsedByInstr(MI);
-  if (MICC == AArch64CC::Invalid)
+  if (MICC == AArch64CC::Invalid || MICC == AArch64CC::AL ||
+      MICC == AArch64CC::NV)
     return false;
 
-  // NZCV needs to be defined
-  if (MI.findRegisterDefOperandIdx(AArch64::NZCV, /*TRI=*/nullptr, true) != -1)
+  // NZCV needs to be live and defined at MI (not undef).
+  int NZCVUseIdx = MI.findRegisterUseOperandIdx(AArch64::NZCV, &TRI);
+  if (NZCVUseIdx == -1 || MI.getOperand(NZCVUseIdx).isUndef())
     return false;
 
-  // CmpInstr is 'ADDS %vreg, 0' or 'SUBS %vreg, 0' or 'SUBS %vreg, 1'
+  // CmpInstr is 'ADDS %vreg, 0' or 'SUBS %vreg, 0' or 'SUBS %vreg, 1' (unshifted)
   const unsigned CmpOpcode = CmpInstr.getOpcode();
   bool IsSubsRegImm = isSUBSRegImm(CmpOpcode);
-  if (CmpValue && !IsSubsRegImm)
+  if (CmpValue && (!IsSubsRegImm || !CmpInstr.getOperand(3).isImm() ||
+                   CmpInstr.getOperand(3).getImm() != 0))
     return false;
   if (!CmpValue && !IsSubsRegImm && !isADDSRegImm(CmpOpcode))
     return false;
 
-  // MI conditions allowed: eq, ne, mi, pl
-  UsedNZCV MIUsedNZCV = getUsedNZCV(MICC);
-  if (MIUsedNZCV.C || MIUsedNZCV.V)
-    return false;
-
+  SmallVector<MachineInstr *, 4> CCUseInstrs;
   std::optional<UsedNZCV> NZCVUsedAfterCmp =
       examineCFlagsUse(MI, CmpInstr, TRI, &CCUseInstrs);
-  // Condition flags are not used in CmpInstr basic block successors and only
-  // Z or N flags allowed to be used after CmpInstr within its basic block
-  if (!NZCVUsedAfterCmp || NZCVUsedAfterCmp->C || NZCVUsedAfterCmp->V)
+  if (!NZCVUsedAfterCmp)
     return false;
-  // Z or N flag used after CmpInstr must correspond to the flag used in MI
-  if ((MIUsedNZCV.Z && NZCVUsedAfterCmp->N) ||
-      (MIUsedNZCV.N && NZCVUsedAfterCmp->Z))
-    return false;
-  // If CmpInstr is comparison to zero MI conditions are limited to eq, ne
-  if (MIUsedNZCV.N && !CmpValue)
-    return false;
+
+  // Every user of CmpInstr's NZCV must have an equivalent condition code
+  // directly on the NZCV flags consumed by MI.
+  for (MachineInstr *CCUseInstr : CCUseInstrs) {
+    AArch64CC::CondCode UseCC = findCondCodeUsedByInstr(*CCUseInstr);
+    AArch64CC::CondCode NewCC =
+        mapCmpZeroOrOneCondCode(MICC, UseCC, CmpValue, IsSubsRegImm);
+    if (NewCC == AArch64CC::Invalid)
+      return false;
+    CCUpdates.emplace_back(CCUseInstr, NewCC);
+  }
 
   // There must be no defs of flags between MI and CmpInstr
   if (areCFlagsAccessedBetweenInstrs(&MI, &CmpInstr, &TRI, AK_Write))
     return false;
 
-  // Condition code is inverted in the following cases:
-  // 1. MI condition is ne; CmpInstr is 'ADDS %vreg, 0' or 'SUBS %vreg, 0'
-  // 2. MI condition is eq, pl; CmpInstr is 'SUBS %vreg, 1'
-  IsInvertCC = (CmpValue && (MICC == AArch64CC::EQ || MICC == AArch64CC::PL)) ||
-               (!CmpValue && MICC == AArch64CC::NE);
   return true;
 }
 
@@ -2657,6 +2703,17 @@ static bool canCmpInstrBeRemoved(MachineInstr &MI, MachineInstr &CmpInstr,
 ///   b.pl
 ///    \endcode
 ///
+/// 3. \code
+///   csinc w9, wzr, wzr, le
+///   cmp   w9, #0
+///   csneg w0, w1, w2, ne
+///    \endcode
+/// to
+///    \code
+///   csinc w9, wzr, wzr, le
+///   csneg w0, w1, w2, gt
+///    \endcode
+///
 /// \param  CmpInstr comparison instruction
 /// \return True when comparison removed
 bool AArch64InstrInfo::removeCmpToZeroOrOne(
@@ -2666,23 +2723,21 @@ bool AArch64InstrInfo::removeCmpToZeroOrOne(
   if (!MI)
     return false;
   const TargetRegisterInfo &TRI = getRegisterInfo();
-  SmallVector<MachineInstr *, 4> CCUseInstrs;
-  bool IsInvertCC = false;
-  if (!canCmpInstrBeRemoved(*MI, CmpInstr, CmpValue, TRI, CCUseInstrs,
-                            IsInvertCC))
+  SmallVector<std::pair<MachineInstr *, AArch64CC::CondCode>, 4> CCUpdates;
+  if (!canCmpInstrBeRemoved(*MI, CmpInstr, CmpValue, TRI, CCUpdates))
     return false;
+  // NZCV will now remain live from MI through the rewritten CC users.
+  if (!CCUpdates.empty()) {
+    for (MachineInstr &I :
+         make_range(MI->getIterator(), CmpInstr.getIterator()))
+      I.clearRegisterKills(AArch64::NZCV, &TRI);
+  }
   // Make transformation
   CmpInstr.eraseFromParent();
-  if (IsInvertCC) {
-    // Invert condition codes in CmpInstr CC users
-    for (MachineInstr *CCUseInstr : CCUseInstrs) {
-      int Idx = findCondCodeUseOperandIdxForBranchOrSelect(*CCUseInstr);
-      assert(Idx >= 0 && "Unexpected instruction using CC.");
-      MachineOperand &CCOperand = CCUseInstr->getOperand(Idx);
-      AArch64CC::CondCode CCUse = AArch64CC::getInvertedCondCode(
-          static_cast<AArch64CC::CondCode>(CCOperand.getImm()));
-      CCOperand.setImm(CCUse);
-    }
+  for (auto [CCUseInstr, NewCC] : CCUpdates) {
+    int Idx = findCondCodeUseOperandIdx(*CCUseInstr);
+    assert(Idx >= 0 && "Unexpected instruction using CC.");
+    CCUseInstr->getOperand(Idx).setImm(NewCC);
   }
   return true;
 }
