@@ -1808,10 +1808,14 @@ bool AArch64InstrInfo::analyzeCompare(const MachineInstr &MI, Register &SrcReg,
   case AArch64::ADDSWri:
   case AArch64::SUBSXri:
   case AArch64::ADDSXri:
+    if (!MI.getOperand(2).isImm() || !MI.getOperand(3).isImm())
+      return false;
     SrcReg = MI.getOperand(1).getReg();
     SrcReg2 = 0;
     CmpMask = ~0;
-    CmpValue = MI.getOperand(2).getImm();
+    CmpValue = static_cast<int64_t>(
+        static_cast<uint64_t>(MI.getOperand(2).getImm())
+        << MI.getOperand(3).getImm());
     return true;
   case AArch64::ANDSWri:
   case AArch64::ANDSXri:
