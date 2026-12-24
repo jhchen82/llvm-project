@@ -17362,6 +17362,36 @@ SDValue AArch64TargetLowering::LowerFixedLengthBuildVectorToSVE(
   return convertFromScalableVector(DAG, VT, Vec);
 }
 
+// Pack a 64-bit constant fixed-length BUILD_VECTOR into a little-endian i64
+// value (treating UNDEF/POISON lanes as zero).
+static std::optional<uint64_t>
+pack64BitConstBuildVector(const BuildVectorSDNode *BVN, EVT VT,
+                          bool IsBigEndian) {
+  if (!BVN->isConstant() || !VT.isFixedLengthVector() ||
+      VT.getSizeInBits() != 64 || IsBigEndian)
+    return std::nullopt;
+
+  APInt PackedVal(64, 0);
+  unsigned BitPos = 0;
+  unsigned EltSizeInBits = VT.getScalarSizeInBits();
+  for (unsigned I = 0, E = BVN->getNumOperands(); I != E; ++I) {
+    const SDValue &LaneOp = BVN->getOperand(I);
+    APInt LaneBits;
+    if (LaneOp.isUndef())
+      LaneBits = APInt(EltSizeInBits, 0);
+    else if (auto *C = dyn_cast<ConstantSDNode>(LaneOp))
+      LaneBits = C->getAPIntValue();
+    else if (auto *CFP = dyn_cast<ConstantFPSDNode>(LaneOp))
+      LaneBits = CFP->getValueAPF().bitcastToAPInt();
+    else
+      return std::nullopt;
+
+    PackedVal |= LaneBits.trunc(EltSizeInBits).zext(64) << BitPos;
+    BitPos += EltSizeInBits;
+  }
+  return PackedVal.getZExtValue();
+}
+
 SDValue AArch64TargetLowering::LowerBUILD_VECTOR(SDValue Op,
                                                  SelectionDAG &DAG) const {
   EVT VT = Op.getValueType();
@@ -17376,8 +17406,60 @@ SDValue AArch64TargetLowering::LowerBUILD_VECTOR(SDValue Op,
         OverrideNEON = true;
     }
   }
-  if (useSVEForFixedLengthVectorVT(VT, OverrideNEON))
-    return LowerFixedLengthBuildVectorToSVE(Op, DAG);
+  if (useSVEForFixedLengthVectorVT(VT, OverrideNEON)) {
+    // For a non-zero 64-bit little-endian constant vector used exclusively by
+    // simple non-nontemporal stores that can fold a bitcasted i64 store, avoid
+    // SVE INDEX / streaming-SVE materialization when the packed i64 fits in a
+    // single GPR move/logical immediate. With NEON available, fall through so
+    // ConstantBuildVector (MOVI, preserving FPR stp pairing) and the packed-i64
+    // lowering below run identically to non-SVE Armv8-A; in streaming-SVE mode
+    // without NEON, lower directly to bitcast(i64).
+    if (auto *ConstBVN = dyn_cast<BuildVectorSDNode>(Op.getNode())) {
+      auto AllUsesAreSimpleStores = [&](SDValue Root) {
+        SmallPtrSet<SDNode *, 8> Visited;
+        SmallVector<SDNode *, 8> Worklist = {Root.getNode()};
+        Visited.insert(Root.getNode());
+        bool HasStore = false;
+        while (!Worklist.empty()) {
+          SDNode *Cur = Worklist.pop_back_val();
+          for (SDNode *U : Cur->users()) {
+            if (U->getOpcode() == ISD::BITCAST) {
+              if (Visited.insert(U).second)
+                Worklist.push_back(U);
+              continue;
+            }
+            auto *UseSt = dyn_cast<StoreSDNode>(U);
+            if (!UseSt || UseSt->getValue().getNode() != Cur ||
+                !UseSt->isSimple() || UseSt->isTruncatingStore() ||
+                UseSt->isIndexed() || UseSt->isNonTemporal() ||
+                !isStoreBitCastBeneficial(UseSt->getMemoryVT(), MVT::i64, DAG,
+                                          *UseSt->getMemOperand()))
+              return false;
+            HasStore = true;
+          }
+        }
+        return HasStore;
+      };
+
+      if (auto PackedVal = pack64BitConstBuildVector(
+              ConstBVN, VT, DAG.getDataLayout().isBigEndian())) {
+        if (*PackedVal != 0 && AllUsesAreSimpleStores(Op)) {
+          SmallVector<AArch64_IMM::ImmInsnModel, 4> Insns;
+          AArch64_IMM::expandMOVImm(*PackedVal, 64, Insns);
+          if (Insns.size() == 1) {
+            if (!Subtarget->isNeonAvailable()) {
+              SDLoc DL(Op);
+              SDValue ScalarConst = DAG.getConstant(*PackedVal, DL, MVT::i64);
+              return DAG.getNode(ISD::BITCAST, DL, VT, ScalarConst);
+            }
+            OverrideNEON = false;
+          }
+        }
+      }
+    }
+    if (useSVEForFixedLengthVectorVT(VT, OverrideNEON))
+      return LowerFixedLengthBuildVectorToSVE(Op, DAG);
+  }
 
   // Try to build a simple constant vector.
   Op = NormalizeBuildVector(Op, DAG);
@@ -17662,37 +17744,17 @@ SDValue AArch64TargetLowering::LowerBUILD_VECTOR(SDValue Op,
   // This is cheaper than a load if the immediate can be materialized in a few
   // mov instructions. This optimization is disabled for big-endian targets for
   // now.
-  if (BVN->isConstant() && VT.isFixedLengthVector() &&
-      VT.getSizeInBits() == 64 && !DAG.getDataLayout().isBigEndian()) {
+  if (auto PackedVal = pack64BitConstBuildVector(
+          BVN, VT, DAG.getDataLayout().isBigEndian())) {
     const SDLoc DL(Op);
-    APInt PackedVal(64, 0);
-    unsigned BitPos = 0;
-
-    unsigned EltSizeInBits = VT.getScalarSizeInBits();
-    for (unsigned i = 0, e = BVN->getNumOperands(); i != e; ++i) {
-      const SDValue &LaneOp = BVN->getOperand(i);
-      APInt LaneBits;
-      if (LaneOp.getOpcode() == ISD::UNDEF)
-        LaneBits = APInt(EltSizeInBits, 0);
-      else if (auto *C = dyn_cast<ConstantSDNode>(LaneOp))
-        LaneBits = C->getAPIntValue();
-      else if (auto *CFP = dyn_cast<ConstantFPSDNode>(LaneOp))
-        LaneBits = CFP->getValueAPF().bitcastToAPInt();
-      else
-        return SDValue();
-
-      PackedVal |= LaneBits.trunc(VT.getScalarSizeInBits()).zext(64) << BitPos;
-      BitPos += EltSizeInBits;
-    }
-
     // This optimization kicks in if the number of mov instructions
     // is under 2
     SmallVector<AArch64_IMM::ImmInsnModel, 4> Insns;
-    AArch64_IMM::expandMOVImm(PackedVal.getZExtValue(), 64, Insns);
+    AArch64_IMM::expandMOVImm(*PackedVal, 64, Insns);
     if (Insns.size() > 2)
       return SDValue();
 
-    SDValue ScalarConst = DAG.getConstant(PackedVal, DL, MVT::i64);
+    SDValue ScalarConst = DAG.getConstant(*PackedVal, DL, MVT::i64);
     // Use BITCAST to reinterpret the scalar constant's bits as a vector.
     return DAG.getNode(ISD::BITCAST, DL, VT, ScalarConst);
   }

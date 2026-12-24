@@ -223,7 +223,7 @@ define void @build_vector_mod_inverse_v8i8_0xAA(ptr %a) #0 {
 define void @build_vector_mod_inverse_v8i8_neg1(ptr %a) #0 {
 ; VBITS_GE_256-LABEL: build_vector_mod_inverse_v8i8_neg1:
 ; VBITS_GE_256:       // %bb.0:
-; VBITS_GE_256-NEXT:    index z0.b, #2, #-1
+; VBITS_GE_256-NEXT:    movi v0.4h, #253, lsl #8
 ; VBITS_GE_256-NEXT:    str d0, [x0]
 ; VBITS_GE_256-NEXT:    ret
   store <8 x i8> <i8 poison, i8 poison, i8 0, i8 poison, i8 poison, i8 253, i8 poison, i8 poison>, ptr %a
@@ -493,6 +493,16 @@ define void @wide_build_vector_streaming(i64 %a, i64 %b, i64 %c, i64 %d, ptr %p)
   %v3 = insertelement <4 x i64> %v2, i64 %d, i64 3
   store <4 x i64> %v3, ptr %p, align 32
   ret void
+}
+
+; Retain modular-inverse SVE index coverage for non-store uses.
+define <8 x i8> @build_vector_mod_inverse_v8i8_neg1_ret() #0 {
+; VBITS_GE_256-LABEL: build_vector_mod_inverse_v8i8_neg1_ret:
+; VBITS_GE_256:       // %bb.0:
+; VBITS_GE_256-NEXT:    index z0.b, #2, #-1
+; VBITS_GE_256-NEXT:    // kill: def $d0 killed $d0 killed $z0
+; VBITS_GE_256-NEXT:    ret
+  ret <8 x i8> <i8 poison, i8 poison, i8 0, i8 poison, i8 poison, i8 253, i8 poison, i8 poison>
 }
 
 attributes #0 = { "target-features"="+sve" }
