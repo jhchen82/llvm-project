@@ -15,6 +15,7 @@
 
 #include "llvm/CodeGen/StackProtector.h"
 #include "CodeGenOptions.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/BranchProbabilityInfo.h"
@@ -48,6 +49,8 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include <optional>
 
 using namespace llvm;
@@ -55,6 +58,10 @@ using namespace llvm;
 #define DEBUG_TYPE "stack-protector"
 
 STATISTIC(NumFunProtected, "Number of functions protected");
+STATISTIC(NumFunSunk,
+          "Number of functions with sunk stack protector prologue");
+STATISTIC(NumRetSplit,
+          "Number of shared return blocks split for stack protector sinking");
 STATISTIC(NumAddrTaken, "Number of local variables that have their address"
                         " taken.");
 
@@ -64,10 +71,12 @@ STATISTIC(NumAddrTaken, "Number of local variables that have their address"
 ///  - The prologue code loads and stores the stack guard onto the stack.
 ///  - The epilogue checks the value stored in the prologue against the original
 ///    value. It calls __stack_chk_fail if they differ.
-static bool InsertStackProtectors(const TargetLowering &TLI,
-                                  const LibcallLoweringInfo &Libcalls,
-                                  Function *F, DomTreeUpdater *DTU,
-                                  bool &HasPrologue, bool &HasIRCheck);
+static bool InsertStackProtectors(
+    const TargetLowering &TLI, const LibcallLoweringInfo &Libcalls, Function *F,
+    DomTreeUpdater *DTU,
+    const DenseMap<const AllocaInst *, MachineFrameInfo::SSPLayoutKind> &Layout,
+    bool &HasPrologue, bool &HasIRCheck, bool &SunkPrologue,
+    SmallPtrSetImpl<const BasicBlock *> &CheckedBBs);
 
 /// CreateFailBB - Create a basic block to jump to when the stack protector
 /// check fails.
@@ -75,7 +84,9 @@ static BasicBlock *CreateFailBB(Function *F,
                                 const LibcallLoweringInfo &Libcalls);
 
 bool SSPLayoutInfo::shouldEmitSDCheck(const BasicBlock &BB) const {
-  return HasPrologue && !HasIRCheck && isa<ReturnInst>(BB.getTerminator());
+  if (!HasPrologue || HasIRCheck || !isa<ReturnInst>(BB.getTerminator()))
+    return false;
+  return !SunkPrologue || CheckedBBs.contains(&BB);
 }
 
 void SSPLayoutInfo::copyToMachineFrameInfo(MachineFrameInfo &MFI) const {
@@ -142,8 +153,9 @@ PreservedAnalyses StackProtectorPass::run(Function &F,
       getLibcallLowering(*LibcallLowering, *STI);
 
   ++NumFunProtected;
-  bool Changed = InsertStackProtectors(*TLI, Libcalls, &F, DT ? &DTU : nullptr,
-                                       Info.HasPrologue, Info.HasIRCheck);
+  bool Changed = InsertStackProtectors(
+      *TLI, Libcalls, &F, DT ? &DTU : nullptr, Info.Layout, Info.HasPrologue,
+      Info.HasIRCheck, Info.SunkPrologue, Info.CheckedBBs);
 #ifdef EXPENSIVE_CHECKS
   assert((!DT ||
           DTU.getDomTree().verify(DominatorTree::VerificationLevel::Full)) &&
@@ -184,8 +196,11 @@ bool StackProtector::runOnFunction(Function &Fn) {
   if (auto *DTWP = getAnalysisIfAvailable<DominatorTreeWrapperPass>())
     DTU.emplace(DTWP->getDomTree(), DomTreeUpdater::UpdateStrategy::Lazy);
   TM = &getAnalysis<TargetPassConfig>().getTM<TargetMachine>();
+  LayoutInfo.Layout.clear();
   LayoutInfo.HasPrologue = false;
   LayoutInfo.HasIRCheck = false;
+  LayoutInfo.SunkPrologue = false;
+  LayoutInfo.CheckedBBs.clear();
 
   if (!requiresStackProtector(F, &LayoutInfo.Layout))
     return false;
@@ -206,9 +221,10 @@ bool StackProtector::runOnFunction(Function &Fn) {
   const TargetLowering *TLI = Subtarget->getTargetLowering();
 
   ++NumFunProtected;
-  bool Changed =
-      InsertStackProtectors(*TLI, Libcalls, F, DTU ? &*DTU : nullptr,
-                            LayoutInfo.HasPrologue, LayoutInfo.HasIRCheck);
+  bool Changed = InsertStackProtectors(
+      *TLI, Libcalls, F, DTU ? &*DTU : nullptr, LayoutInfo.Layout,
+      LayoutInfo.HasPrologue, LayoutInfo.HasIRCheck, LayoutInfo.SunkPrologue,
+      LayoutInfo.CheckedBBs);
 #ifdef EXPENSIVE_CHECKS
   assert((!DTU ||
           DTU->getDomTree().verify(DominatorTree::VerificationLevel::Full)) &&
@@ -565,11 +581,12 @@ static Value *getStackGuard(const TargetLoweringBase &TLI,
   return B.CreateIntrinsic(Intrinsic::stackguard, {});
 }
 
-/// Insert code into the entry block that stores the stack guard
-/// variable onto the stack:
+/// Insert code that allocates the stack guard slot in the entry block and
+/// stores the stack guard onto the stack in GuardInsertBB:
 ///
 ///   entry:
-///     StackGuardSlot = alloca i8*
+///     StackGuardSlot = alloca ptr
+///   GuardInsertBB:
 ///     StackGuard = <stack guard>
 ///     call void @llvm.stackprotector(StackGuard, StackGuardSlot)
 ///
@@ -578,22 +595,330 @@ static Value *getStackGuard(const TargetLoweringBase &TLI,
 static bool CreatePrologue(Function *F, Module *M, Instruction *CheckLoc,
                            const TargetLoweringBase *TLI,
                            const LibcallLoweringInfo &Libcalls,
-                           AllocaInst *&AI) {
+                           AllocaInst *&AI, BasicBlock *GuardInsertBB) {
   bool SupportsSelectionDAGSP = false;
   IRBuilder<> B(&F->getEntryBlock().front());
   PointerType *PtrTy = PointerType::getUnqual(CheckLoc->getContext());
   AI = B.CreateAlloca(PtrTy, nullptr, "StackGuardSlot");
 
+  if (GuardInsertBB != &F->getEntryBlock()) {
+    B.SetInsertPoint(GuardInsertBB, GuardInsertBB->getFirstInsertionPt());
+    B.SetCurrentDebugLocation(DebugLoc());
+  }
   Value *GuardSlot =
       getStackGuard(*TLI, Libcalls, M, B, &SupportsSelectionDAGSP);
   B.CreateIntrinsic(Intrinsic::stackprotector, {GuardSlot, AI});
   return SupportsSelectionDAGSP;
 }
 
-bool InsertStackProtectors(const TargetLowering &TLI,
-                           const LibcallLoweringInfo &Libcalls, Function *F,
-                           DomTreeUpdater *DTU, bool &HasPrologue,
-                           bool &HasIRCheck) {
+static Instruction *findCheckLoc(BasicBlock &BB, const CodeGenOptions &Opts) {
+  if (Instruction *RI = dyn_cast<ReturnInst>(BB.getTerminator()))
+    return RI;
+  if (Opts.stack_protector_check_noreturn_call) {
+    for (auto &Inst : BB) {
+      if (auto *IB = dyn_cast<IntrinsicInst>(&Inst);
+          IB && IB->getIntrinsicID() == Intrinsic::eh_sjlj_callsite)
+        return IB;
+      if (auto *CB = dyn_cast<CallBase>(&Inst))
+        if (CB->doesNotReturn() && !CB->doesNotThrow())
+          return CB;
+    }
+  }
+  return nullptr;
+}
+
+/// Attempt to sink @llvm.stackprotector initialization out of the entry block
+/// to the nearest common dominator (lifted out of any cycle, natural or
+/// irreducible) of all uses of protected stack objects. When all protected
+/// exits are dominated by SaveBB (optionally after splitting tiny shared return
+/// blocks into unprotected fast returns and protected returns), returns true
+/// and populates SaveBB and CheckedBBs.
+static bool trySinkStackProtector(
+    Function &F, const TargetLowering &TLI,
+    const DenseMap<const AllocaInst *, MachineFrameInfo::SSPLayoutKind> &Layout,
+    const CodeGenOptions &Opts, DomTreeUpdater *DTU, BasicBlock *&SaveBB,
+    SmallPtrSetImpl<const BasicBlock *> &CheckedBBs) {
+  if (!Opts.stack_protector_sinking ||
+      TLI.getTargetMachine().getOptLevel() == CodeGenOptLevel::None)
+    return false;
+  // Restrict sinking to -fstack-protector-strong: -fstack-protector-all
+  // requires entry-to-exit protection regardless of local uses, while plain
+  // -fstack-protector omits small buffers and address-taken locals from Layout.
+  if (!F.hasFnAttribute(Attribute::StackProtectStrong) ||
+      F.hasFnAttribute(Attribute::StackProtectReq) || F.hasOptNone() ||
+      F.hasMinSize() || F.callsFunctionThatReturnsTwice() ||
+      F.hasPersonalityFn() || Layout.empty() || F.size() <= 1)
+    return false;
+  if (findStackProtectorIntrinsic(F))
+    return false;
+
+  BasicBlock *EntryBB = &F.getEntryBlock();
+  SmallPtrSet<BasicBlock *, 8> MustProtectBBs;
+  // Scan protected-alloca uses first so functions that touch a protected alloca
+  // in EntryBB bail out immediately without scanning F or building a DomTree.
+  for (const auto &[AI, Kind] : Layout) {
+    (void)Kind;
+    for (const Use &U : AI->uses()) {
+      const auto *UserI = dyn_cast<Instruction>(U.getUser());
+      if (!UserI)
+        return false;
+      if (isa<DbgInfoIntrinsic>(UserI))
+        continue;
+      if (const auto *II = dyn_cast<IntrinsicInst>(UserI))
+        if (II->isLifetimeStartOrEnd() || isa<PseudoProbeInst>(II))
+          continue;
+      BasicBlock *UseBB = nullptr;
+      if (const auto *PN = dyn_cast<PHINode>(UserI))
+        UseBB = PN->getIncomingBlock(U);
+      else
+        UseBB = const_cast<BasicBlock *>(UserI->getParent());
+      if (UseBB == EntryBB)
+        return false;
+      MustProtectBBs.insert(UseBB);
+    }
+  }
+
+  for (BasicBlock &BB : F) {
+    Instruction *Term = BB.getTerminator();
+    if (isa<IndirectBrInst>(Term) || isa<CallBrInst>(Term))
+      return false;
+    for (Instruction &I : BB) {
+      if (auto *AI = dyn_cast<AllocaInst>(&I)) {
+        if (!AI->isStaticAlloca())
+          return false;
+      } else if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (CB->isInlineAsm()) {
+          if (&BB == EntryBB)
+            return false;
+          MustProtectBBs.insert(&BB);
+        }
+        if (auto *II = dyn_cast<IntrinsicInst>(CB)) {
+          switch (II->getIntrinsicID()) {
+          case Intrinsic::vastart:
+          case Intrinsic::stacksave:
+          case Intrinsic::stackrestore:
+          case Intrinsic::frameaddress:
+          case Intrinsic::returnaddress:
+          case Intrinsic::addressofreturnaddress:
+          case Intrinsic::sponentry:
+          case Intrinsic::localescape:
+          case Intrinsic::localrecover:
+          case Intrinsic::eh_dwarf_cfa:
+          case Intrinsic::eh_return_i32:
+          case Intrinsic::eh_return_i64:
+          case Intrinsic::eh_sjlj_setjmp:
+          case Intrinsic::eh_sjlj_callsite:
+          case Intrinsic::eh_sjlj_setup_dispatch:
+          case Intrinsic::call_preallocated_setup:
+          case Intrinsic::read_register:
+          case Intrinsic::write_register:
+            return false;
+          default:
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  if (MustProtectBBs.empty())
+    return false;
+
+  std::optional<DominatorTree> LocalDT;
+  DominatorTree *DT = nullptr;
+  if (DTU && DTU->hasDomTree()) {
+    DTU->flush();
+    DT = &DTU->getDomTree();
+  } else {
+    LocalDT.emplace(F);
+    DT = &*LocalDT;
+  }
+
+  SaveBB = nullptr;
+  for (BasicBlock *BB : MustProtectBBs) {
+    if (!DT->isReachableFromEntry(BB))
+      continue;
+    SaveBB = SaveBB ? DT->findNearestCommonDominator(SaveBB, BB) : BB;
+    if (!SaveBB || SaveBB == EntryBB)
+      return false;
+  }
+  if (!SaveBB || SaveBB == EntryBB || !DT->isReachableFromEntry(SaveBB))
+    return false;
+
+  // Lift SaveBB out of any cycle (both natural loops and irreducible cycles)
+  // so @llvm.stackprotector executes at most once per function invocation and
+  // cannot re-initialize a corrupted canary on a subsequent iteration.
+  auto CanReachSelf = [](BasicBlock *Start) {
+    SmallPtrSet<const BasicBlock *, 32> Visited;
+    SmallVector<BasicBlock *, 32> Worklist;
+    for (BasicBlock *Succ : successors(Start)) {
+      if (Succ == Start)
+        return true;
+      if (Visited.insert(Succ).second)
+        Worklist.push_back(Succ);
+    }
+    while (!Worklist.empty()) {
+      BasicBlock *Cur = Worklist.pop_back_val();
+      for (BasicBlock *Succ : successors(Cur)) {
+        if (Succ == Start)
+          return true;
+        if (Visited.insert(Succ).second)
+          Worklist.push_back(Succ);
+      }
+    }
+    return false;
+  };
+
+  while (SaveBB != EntryBB && CanReachSelf(SaveBB)) {
+    DomTreeNode *Node = DT->getNode(SaveBB);
+    if (!Node || !Node->getIDom())
+      return false;
+    SaveBB = Node->getIDom()->getBlock();
+  }
+  if (!SaveBB || SaveBB == EntryBB || !DT->isReachableFromEntry(SaveBB))
+    return false;
+
+  auto ComputeReachable = [](BasicBlock *Start, BasicBlock *StopAt) {
+    SmallPtrSet<const BasicBlock *, 32> Visited;
+    SmallVector<BasicBlock *, 32> Worklist;
+    if (Start != StopAt && Visited.insert(Start).second)
+      Worklist.push_back(Start);
+    while (!Worklist.empty()) {
+      BasicBlock *Cur = Worklist.pop_back_val();
+      for (BasicBlock *Succ : successors(Cur))
+        if (Succ != StopAt && Visited.insert(Succ).second)
+          Worklist.push_back(Succ);
+    }
+    return Visited;
+  };
+
+  SmallPtrSet<const BasicBlock *, 32> ReachableFromSave =
+      ComputeReachable(SaveBB, /*StopAt=*/nullptr);
+  SmallPtrSet<const BasicBlock *, 32> ReachableWithoutSave =
+      ComputeReachable(EntryBB, /*StopAt=*/SaveBB);
+
+  constexpr unsigned MaxSharedRetSplits = 4;
+  bool HasFastExit = false;
+  SmallVector<BasicBlock *, 4> PureProtectedExits;
+  struct SharedExitInfo {
+    BasicBlock *ExitBB;
+    SmallVector<BasicBlock *, 4> DirtyPreds;
+  };
+  SmallVector<SharedExitInfo, 4> SharedExitsToSplit;
+
+  for (BasicBlock &BB : F) {
+    if (!DT->isReachableFromEntry(&BB))
+      continue;
+    if (!findCheckLoc(BB, Opts))
+      continue;
+
+    bool FromSave = ReachableFromSave.contains(&BB);
+    bool WithoutSave = ReachableWithoutSave.contains(&BB);
+    if (WithoutSave && !FromSave) {
+      HasFastExit = true;
+    } else if (FromSave && !WithoutSave) {
+      if (!DT->dominates(SaveBB, &BB))
+        return false;
+      PureProtectedExits.push_back(&BB);
+    } else if (FromSave && WithoutSave) {
+      if (F.hasOptSize() || !isa<ReturnInst>(BB.getTerminator()) ||
+          BB.hasAddressTaken() ||
+          SharedExitsToSplit.size() >= MaxSharedRetSplits)
+        return false;
+
+      unsigned NumInsts = 0;
+      for (const Instruction &I : BB) {
+        if (isa<PHINode>(I) || isa<DbgInfoIntrinsic>(I))
+          continue;
+        if (const auto *II = dyn_cast<IntrinsicInst>(&I))
+          if (II->isLifetimeStartOrEnd() || isa<PseudoProbeInst>(II))
+            continue;
+        if (isa<CallBase>(I))
+          return false;
+        if (++NumInsts > Opts.stack_protector_max_ret_split_insts)
+          return false;
+      }
+
+      SmallPtrSet<BasicBlock *, 8> DirtyPredSet;
+      SmallVector<BasicBlock *, 4> DirtyPreds;
+      bool HasCleanPred = false;
+      for (BasicBlock *Pred : predecessors(&BB)) {
+        if (!DT->isReachableFromEntry(Pred))
+          continue;
+        bool PredFromSave = ReachableFromSave.contains(Pred);
+        bool PredWithoutSave = ReachableWithoutSave.contains(Pred);
+        if (PredFromSave && PredWithoutSave)
+          return false;
+        if (PredFromSave) {
+          if (DirtyPredSet.insert(Pred).second)
+            DirtyPreds.push_back(Pred);
+        } else {
+          HasCleanPred = true;
+        }
+      }
+      if (DirtyPreds.empty() || !HasCleanPred)
+        return false;
+
+      SharedExitsToSplit.push_back({&BB, std::move(DirtyPreds)});
+      HasFastExit = true;
+    }
+  }
+
+  if (!HasFastExit ||
+      (PureProtectedExits.empty() && SharedExitsToSplit.empty()))
+    return false;
+
+  SmallVector<DominatorTree::UpdateType, 8> DTUpdates;
+  const RemapFlags RF = RF_NoModuleLevelChanges | RF_IgnoreMissingLocals;
+  for (SharedExitInfo &Info : SharedExitsToSplit) {
+    BasicBlock *ExitBB = Info.ExitBB;
+    SmallPtrSet<BasicBlock *, 8> DirtyPredSet(Info.DirtyPreds.begin(),
+                                              Info.DirtyPreds.end());
+
+    ValueToValueMapTy VMap;
+    BasicBlock *SspBB = CloneBasicBlock(ExitBB, VMap, ".ssp", &F);
+    SspBB->moveAfter(ExitBB);
+    for (Instruction &I : *SspBB) {
+      RemapInstruction(&I, VMap, RF);
+      RemapDbgRecordRange(F.getParent(), I.getDbgRecordRange(), VMap, RF);
+    }
+
+    for (PHINode &PN : SspBB->phis())
+      for (int I = PN.getNumIncomingValues() - 1; I >= 0; --I)
+        if (!DirtyPredSet.contains(PN.getIncomingBlock(I)))
+          PN.removeIncomingValue(I, /*DeletePHIIfEmpty=*/false);
+
+    for (PHINode &PN : ExitBB->phis())
+      for (int I = PN.getNumIncomingValues() - 1; I >= 0; --I)
+        if (DirtyPredSet.contains(PN.getIncomingBlock(I)))
+          PN.removeIncomingValue(I, /*DeletePHIIfEmpty=*/false);
+
+    for (BasicBlock *Pred : Info.DirtyPreds) {
+      Pred->getTerminator()->replaceSuccessorWith(ExitBB, SspBB);
+      DTUpdates.push_back({DominatorTree::Delete, Pred, ExitBB});
+      DTUpdates.push_back({DominatorTree::Insert, Pred, SspBB});
+    }
+
+    CheckedBBs.insert(SspBB);
+    ++NumRetSplit;
+  }
+
+  if (DTU && !DTUpdates.empty())
+    DTU->applyUpdates(DTUpdates);
+
+  for (BasicBlock *ExitBB : PureProtectedExits)
+    CheckedBBs.insert(ExitBB);
+
+  ++NumFunSunk;
+  return true;
+}
+
+bool InsertStackProtectors(
+    const TargetLowering &TLI, const LibcallLoweringInfo &Libcalls, Function *F,
+    DomTreeUpdater *DTU,
+    const DenseMap<const AllocaInst *, MachineFrameInfo::SSPLayoutKind> &Layout,
+    bool &HasPrologue, bool &HasIRCheck, bool &SunkPrologue,
+    SmallPtrSetImpl<const BasicBlock *> &CheckedBBs) {
   const CodeGenOptions &Opts = getCodeGenOptions(*F);
   auto *M = F->getParent();
 
@@ -607,29 +932,20 @@ bool InsertStackProtectors(const TargetLowering &TLI,
   AllocaInst *AI = nullptr; // Place on stack that stores the stack guard.
   BasicBlock *FailBB = nullptr;
 
+  BasicBlock *GuardInsertBB = &F->getEntryBlock();
+  if (trySinkStackProtector(*F, TLI, Layout, Opts, DTU, GuardInsertBB,
+                            CheckedBBs))
+    SunkPrologue = true;
+  else
+    GuardInsertBB = &F->getEntryBlock();
+
   for (BasicBlock &BB : llvm::make_early_inc_range(*F)) {
     // This is stack protector auto generated check BB, skip it.
     if (&BB == FailBB)
       continue;
-    Instruction *CheckLoc = dyn_cast<ReturnInst>(BB.getTerminator());
-    if (!CheckLoc && Opts.stack_protector_check_noreturn_call)
-      for (auto &Inst : BB) {
-        if (IntrinsicInst *IB = dyn_cast<IntrinsicInst>(&Inst);
-            IB && (IB->getIntrinsicID() == Intrinsic::eh_sjlj_callsite)) {
-          // eh_sjlj_callsite has to be in same BB as the
-          // bb terminator. Don't insert within this range.
-          CheckLoc = IB;
-          break;
-        }
-        if (auto *CB = dyn_cast<CallBase>(&Inst))
-          // Do stack check before noreturn calls that aren't nounwind (e.g:
-          // __cxa_throw).
-          if (CB->doesNotReturn() && !CB->doesNotThrow()) {
-            CheckLoc = CB;
-            break;
-          }
-      }
-
+    if (SunkPrologue && !CheckedBBs.contains(&BB))
+      continue;
+    Instruction *CheckLoc = findCheckLoc(BB, Opts);
     if (!CheckLoc)
       continue;
 
@@ -637,7 +953,7 @@ bool InsertStackProtectors(const TargetLowering &TLI,
     if (!HasPrologue) {
       HasPrologue = true;
       SupportsSelectionDAGSP &=
-          CreatePrologue(F, M, CheckLoc, &TLI, Libcalls, AI);
+          CreatePrologue(F, M, CheckLoc, &TLI, Libcalls, AI, GuardInsertBB);
     }
 
     // SelectionDAG based code generation. Nothing else needs to be done here.

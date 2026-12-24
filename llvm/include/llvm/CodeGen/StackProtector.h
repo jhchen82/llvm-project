@@ -16,6 +16,7 @@
 #ifndef LLVM_CODEGEN_STACKPROTECTOR_H
 #define LLVM_CODEGEN_STACKPROTECTOR_H
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/IR/Instructions.h"
@@ -52,6 +53,13 @@ class SSPLayoutInfo {
 
   // IR checking code is generated.
   bool HasIRCheck = false;
+
+  // True when @llvm.stackprotector was sunk below the entry block.
+  bool SunkPrologue = false;
+
+  // When SunkPrologue is true, only basic blocks in CheckedBBs require an
+  // epilogue check.
+  SmallPtrSet<const BasicBlock *, 4> CheckedBBs;
 
 public:
   // Return true if StackProtector is supposed to be handled by SelectionDAG.

@@ -594,6 +594,10 @@ def : AliasOf<"no-stack-coloring", "stack-coloring=false">;
 // StackProtector.cpp
 defm : BoolField<"stack-protector-check-noreturn-call", "true", "">;
 defm : BoolField<"stack-protector-selectiondag", "true", "">;
+defm : BoolField<"stack-protector-sinking", "true",
+  "Sink stack protector guard setup into protected-alloca regions">;
+defm : ValueField<"stack-protector-max-ret-split-insts", "unsigned", "6",
+  "Maximum non-PHI instructions in a shared return block eligible for splitting">;
 // TODO: Remove the old spellings after 2027-05.
 def : AliasOf<"disable-check-noreturn-call", "stack-protector-check-noreturn-call=false">;
 def : AliasOf<"enable-selectiondag-sp", "stack-protector-selectiondag">;
